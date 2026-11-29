@@ -55,7 +55,7 @@ pub fn area_resize_gray(
     out_h: usize,
 ) -> Vec<u8> {
     let mut out = vec![0u8; out_w * out_h];
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || out_w == 0 || out_h == 0 {
         return out;
     }
     for oy in 0..out_h {

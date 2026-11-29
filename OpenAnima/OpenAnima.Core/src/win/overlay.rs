@@ -33,16 +33,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ULW_ALPHA, WINDOW_EX_STYLE, WNDCLASS_STYLES, WM_DESTROY, WM_NCHITTEST, WM_MOVE,
     WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOUSEWHEEL, LoadCursorW, IDC_ARROW, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOPMOST,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE, GWLP_USERDATA, GWL_EXSTYLE,
-    AppendMenuW, CreatePopupMenu, DestroyMenu, FindWindowW, GetCursorPos, PostMessageW,
-    RegisterWindowMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu, HMENU, MENU_ITEM_FLAGS,
-    MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-    SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CONTEXTMENU,
-    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_NULL,
+    GetCursorPos, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
+    FindWindowW, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, WM_CONTEXTMENU,
+    WM_NCRBUTTONDOWN, WM_NCRBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
     GetClassNameW, GetDesktopWindow, GetShellWindow, GetWindowThreadProcessId,
     IsIconic, IsWindowVisible, GWL_STYLE, WS_CAPTION,
 };
 
-use crate::media::{apply_chroma_key, ChromaKeyConfig, FrameSet};
+use crate::media::{ChromaKeyConfig, FrameProvider, FrameSet};
 
 /// Diagnostics: set `OPENANIMA_CORE_PRESENT=0` to skip the actual blit, or
 /// `OPENANIMA_CORE_TOPMOST=0` to skip re-asserting the always-on-top flag.
@@ -120,6 +118,15 @@ fn headless_enabled() -> bool {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     })
+}
+
+static CONTEXT_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct ContextMenuGuard;
+impl Drop for ContextMenuGuard {
+    fn drop(&mut self) {
+        CONTEXT_MENU_OPEN.store(false, Ordering::Release);
+    }
 }
 
 /// Atom of the registered overlay window class.
@@ -278,9 +285,11 @@ pub struct Overlay {
     #[allow(dead_code)]
     pub id: OverlayId,
     pub hwnd: HWND,
-    pub raw_frames: Arc<FrameSet>,
-    pub frames: Arc<FrameSet>,
-    pub index: usize,
+    pub provider: FrameProvider,
+    pub native_width: u32,
+    pub native_height: u32,
+    pub total_frames: usize,
+    pub source: String,
     pub x: i32,
     pub y: i32,
     pub last_presented_x: i32,
@@ -289,6 +298,14 @@ pub struct Overlay {
     pub smooth: bool,
     pub flip_x: bool,
     pub physics: PetPhysics,
+    pub pet: Option<crate::pet::PetRuntime>,
+    pub fx_dx: i32,
+    pub fx_dy: i32,
+    pub fx_alpha_mul: f32,
+    pub perched_on_window: bool,
+    pub cached_fg_rect: Option<RECT>,
+    pub last_env_probe: std::time::Instant,
+    pub last_perch_hop: std::time::Instant,
     pub chroma: ChromaKeyConfig,
     pub screen_h: i32,
     pub alpha: f32,
@@ -321,6 +338,11 @@ impl Overlay {
 
     pub fn height(&self) -> i32 {
         self.height
+    }
+
+    #[allow(dead_code)]
+    pub fn index(&self) -> usize {
+        self.provider.frame_index()
     }
 
     pub fn update_timer_speed(&mut self) {
@@ -358,20 +380,164 @@ impl Overlay {
             return;
         }
         self.chroma = config;
-        self.rebuild_frames();
         self.present();
     }
 
+    pub fn apply_pet_state(&mut self, state: crate::pet::PetStateKind) {
+        let Some(ref pet) = self.pet else { return };
+        let frames = pet.pack.frames_for(state);
+        let fps_ov = pet.pack.fps_overrides.get(&state).copied();
+        let new_provider = FrameProvider::from_frames(frames);
+        let new_native_w = new_provider.width();
+        let new_native_h = new_provider.height();
+        let new_total = new_provider.total_frames();
+        if let Some(fps) = fps_ov {
+            self.base_interval_ms = (1000 / fps.max(1)).max(1) as u32;
+        }
+
+        self.provider = new_provider;
+        self.total_frames = new_total;
+        self.native_width = new_native_w;
+        self.native_height = new_native_h;
+        let initial_delay = self.provider.current_frame().delay_ms.max(16) as u64;
+        self.next_due = std::time::Instant::now() + std::time::Duration::from_millis(initial_delay);
+
+        if !self.virtual_only {
+            let (new_w, new_h) = compute_dimensions(new_native_w, new_native_h, self.screen_h, self.scale);
+            if (new_w != self.width || new_h != self.height) && self.recreate_dib(new_w, new_h) {
+                let dh = new_h - self.height;
+                self.y -= dh;
+                self.physics.exact_y = self.y as f64;
+                self.width = new_w;
+                self.height = new_h;
+                self.row_bytes = (new_w as usize) * 4;
+                with_programmatic_update(|| unsafe {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        self.x + self.fx_dx,
+                        self.y + self.fx_dy,
+                        self.width,
+                        self.height,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    );
+                });
+            }
+        }
+        self.present();
+    }
+
+    pub fn set_pet_unique(&mut self, enabled: bool) {
+        if let Some(ref mut pet) = self.pet {
+            pet.unique_enabled = enabled;
+            if !enabled {
+                self.fx_dx = 0;
+                self.fx_dy = 0;
+                self.fx_alpha_mul = 1.0;
+                if !self.virtual_only {
+                    with_programmatic_update(|| unsafe {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            None,
+                            self.x,
+                            self.y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    });
+                }
+            }
+            self.present();
+        }
+    }
+
+    fn has_adjacent_monitor(
+        cur_mon: windows::Win32::Graphics::Gdi::HMONITOR,
+        test_x: i32,
+        test_y: i32,
+    ) -> bool {
+        unsafe {
+            let pt = POINT { x: test_x, y: test_y };
+            let mon = MonitorFromPoint(pt, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL);
+            !mon.0.is_null() && mon != cur_mon
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline(always)]
     pub fn rebuild_frames(&mut self) {
-        if self.chroma.enabled {
-            self.frames = Arc::new(apply_chroma_key(&self.raw_frames, &self.chroma));
+        // Zero-copy: Chroma Key is applied in-place during present()
+    }
+
+    fn sample_pet_env(&mut self, min_y: i32, max_y: i32) -> crate::pet::PetEnvInput {
+        let mut cursor_dx = 0.0;
+        let mut cursor_dy = 0.0;
+        let mut cursor_dist = f64::MAX;
+        let mut has_cursor = false;
+
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            let cx = self.x + self.width / 2;
+            let cy = self.y + self.height / 2;
+            cursor_dx = (pt.x - cx) as f64;
+            cursor_dy = (pt.y - cy) as f64;
+            cursor_dist = cursor_dx.hypot(cursor_dy);
+            has_cursor = true;
+        }
+
+        let track_win = self
+            .pet
+            .as_ref()
+            .is_some_and(|p| p.needs_active_window_tracking());
+        if track_win {
+            if self.last_env_probe.elapsed() >= std::time::Duration::from_millis(80) {
+                self.last_env_probe = std::time::Instant::now();
+                self.cached_fg_rect = get_external_foreground_window_rect(self.hwnd)
+                    .and_then(|(r, is_fs)| {
+                        let w = r.right - r.left;
+                        let target_y = r.top - self.height;
+                        if !is_fs
+                            && w >= self.width + 20
+                            && target_y >= min_y + 4
+                            && target_y < max_y - 8
+                        {
+                            Some(r)
+                        } else {
+                            None
+                        }
+                    });
+            }
         } else {
-            self.frames = self.raw_frames.clone();
+            self.cached_fg_rect = None;
+            self.perched_on_window = false;
+        }
+
+        crate::pet::PetEnvInput {
+            cursor_dx,
+            cursor_dy,
+            cursor_dist,
+            has_cursor,
+            active_window_available: self.cached_fg_rect.is_some(),
+            on_active_window: self.perched_on_window,
         }
     }
 
     pub fn tick_physics(&mut self, dt: f64) {
-        if !self.physics.enabled || self.physics.is_dragging || !self.visible {
+        if !self.visible || (!self.physics.enabled && self.pet.is_none()) || CONTEXT_MENU_OPEN.load(Ordering::Acquire) {
+            return;
+        }
+
+        if self.physics.is_dragging {
+            self.perched_on_window = false;
+            if let Some(ref mut pet) = self.pet {
+                let env = crate::pet::PetEnvInput::default();
+                let res = pet.step(dt, true, false, 0.0, 0.0, false, false, &env);
+                self.fx_alpha_mul = pet.fx_alpha_mul;
+                if let Some(st) = res.new_state {
+                    self.apply_pet_state(st);
+                }
+            }
             return;
         }
 
@@ -380,24 +546,163 @@ impl Overlay {
         let max_x = (work.right - self.width).max(min_x);
         let min_y = work.top;
         let max_y = (work.bottom - self.height).max(min_y);
+        let test_y = (self.y + self.height / 2).clamp(work.top, (work.bottom - 1).max(work.top));
+        let (cur_mon, cur_mon_rect) = unsafe {
+            let cur = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let rect = if !cur.0.is_null() && GetMonitorInfoW(cur, &mut info).as_bool() {
+                info.rcMonitor
+            } else {
+                work
+            };
+            (cur, rect)
+        };
+
+        let env = if self.pet.is_some() {
+            self.sample_pet_env(min_y, max_y)
+        } else {
+            crate::pet::PetEnvInput::default()
+        };
+
+        // Determine active ground surface (foreground window top edge if perched, else taskbar)
+        let mut surf_min_x = min_x;
+        let mut surf_max_x = max_x;
+        let mut surf_floor_y = max_y;
+        if self.perched_on_window {
+            if let Some(fg) = self.cached_fg_rect {
+                let win_floor = (fg.top - self.height).clamp(min_y, max_y);
+                let win_min_x = fg.left.max(min_x);
+                let win_max_x = (fg.right - self.width).min(max_x);
+                if win_max_x >= win_min_x
+                    && self.x >= fg.left - self.width / 2
+                    && self.x <= fg.right - self.width / 2
+                    && (self.y - win_floor).abs() <= 24
+                {
+                    surf_min_x = win_min_x;
+                    surf_max_x = win_max_x;
+                    surf_floor_y = win_floor;
+                } else {
+                    self.perched_on_window = false;
+                    self.physics.is_grounded = false;
+                }
+            } else {
+                self.perched_on_window = false;
+                self.physics.is_grounded = false;
+            }
+        }
 
         if self.physics.is_grounded {
+            let mut target_y = surf_floor_y;
+            let mut y_from_spring = false;
+
             if self.physics.bouncy && self.physics.spring_amp > 0.3 {
                 self.physics.spring_phase += 28.0 * dt;
                 self.physics.spring_amp *= (1.0 - 9.0 * dt).max(0.0);
                 let bounce_lift = (self.physics.spring_phase.sin().abs()) * self.physics.spring_amp;
-                let target_y = (max_y as f64 - bounce_lift).round() as i32;
-                if target_y != self.y {
+                target_y = (surf_floor_y as f64 - bounce_lift).round() as i32;
+                self.physics.exact_y = target_y as f64;
+                y_from_spring = true;
+            } else {
+                self.physics.spring_amp = 0.0;
+                if self.y < surf_floor_y - 2 {
+                    self.physics.is_grounded = false;
+                    self.physics.vy = 0.0;
+                } else if self.y != surf_floor_y {
+                    self.y = surf_floor_y;
+                    self.physics.exact_y = surf_floor_y as f64;
+                }
+                if self.current_interval_ms != self.base_interval_ms {
+                    self.update_timer_speed();
+                }
+            }
+
+            if self.pet.is_some() {
+                let has_left = !self.perched_on_window
+                    && Self::has_adjacent_monitor(cur_mon, cur_mon_rect.left - 10, test_y);
+                let has_right = !self.perched_on_window
+                    && Self::has_adjacent_monitor(cur_mon, cur_mon_rect.right + 10, test_y);
+                let hit_left = self.physics.exact_x <= (surf_min_x as f64 + 1.0) && !has_left;
+                let hit_right = self.physics.exact_x >= (surf_max_x as f64 - 1.0) && !has_right;
+
+                let (res, fx_dx, fx_dy, fx_alpha) = {
+                    let pet = self.pet.as_mut().unwrap();
+                    let r = pet.step(dt, false, true, self.physics.vx, self.physics.vy, hit_left, hit_right, &env);
+                    (r, pet.fx_dx, pet.fx_dy, pet.fx_alpha_mul)
+                };
+
+                self.physics.exact_x += res.move_x_delta;
+                if !has_left && self.physics.exact_x < surf_min_x as f64 {
+                    self.physics.exact_x = surf_min_x as f64;
+                }
+                if !has_right && self.physics.exact_x > surf_max_x as f64 {
+                    self.physics.exact_x = surf_max_x as f64;
+                }
+
+                if res.request_drop_window && self.perched_on_window {
+                    self.perched_on_window = false;
+                    self.physics.is_grounded = false;
+                    self.physics.vy = 40.0;
+                } else if let Some(vy_jump) = res.trigger_jump_vy {
+                    self.perched_on_window = false;
+                    if res.move_x_delta.abs() > 0.01 && dt > 0.0001 {
+                        self.physics.vx = (res.move_x_delta / dt).clamp(-500.0, 500.0);
+                    }
+                    self.physics.vy = vy_jump;
+                    self.physics.is_grounded = false;
+                } else if res.request_perch_window && !self.perched_on_window {
+                    if let Some(fg) = self.cached_fg_rect {
+                        let win_floor = (fg.top - self.height).clamp(min_y, max_y);
+                        let dist_up = (self.y - win_floor) as f64;
+                        let inside_x = self.x + self.width / 2 >= fg.left && self.x + self.width / 2 <= fg.right;
+                        if inside_x && dist_up > 16.0 && self.last_perch_hop.elapsed() >= std::time::Duration::from_secs(4) {
+                            self.last_perch_hop = std::time::Instant::now();
+                            let hop_vy = -(2.0 * 2200.0 * (dist_up + 36.0)).sqrt().clamp(450.0, 1450.0);
+                            self.physics.vy = hop_vy;
+                            self.physics.is_grounded = false;
+                        }
+                    }
+                }
+
+                let mut need_present = false;
+                if let Some(flip) = res.desired_flip_x {
+                    if self.flip_x != flip {
+                        self.flip_x = flip;
+                        need_present = true;
+                    }
+                }
+                if (self.fx_alpha_mul - fx_alpha).abs() > 0.015 {
+                    self.fx_alpha_mul = fx_alpha;
+                    need_present = true;
+                }
+
+                self.x = self.physics.exact_x.round() as i32;
+                if y_from_spring {
                     self.y = target_y;
-                    self.physics.exact_y = target_y as f64;
-                    self.last_presented_y = target_y;
+                }
+                self.fx_dx = fx_dx;
+                self.fx_dy = fx_dy;
+
+                if let Some(st) = res.new_state {
+                    self.apply_pet_state(st);
+                } else if need_present {
+                    self.present();
+                }
+
+                let draw_x = self.x + self.fx_dx;
+                let draw_y = self.y + self.fx_dy;
+                if draw_x != self.last_presented_x || draw_y != self.last_presented_y {
+                    self.last_presented_x = draw_x;
+                    self.last_presented_y = draw_y;
                     if !self.virtual_only {
                         with_programmatic_update(|| unsafe {
                             let _ = SetWindowPos(
                                 self.hwnd,
                                 None,
-                                self.x,
-                                target_y,
+                                draw_x,
+                                draw_y,
                                 0,
                                 0,
                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -405,21 +710,29 @@ impl Overlay {
                         });
                     }
                 }
-            } else {
-                self.physics.spring_amp = 0.0;
-                if self.y < max_y {
-                    // Floor dropped beneath pet (e.g. walked onto a taller monitor with lower taskbar) -> fall naturally
-                    self.physics.is_grounded = false;
-                    self.physics.vy = 0.0;
-                } else if self.y > max_y {
-                    self.move_to(self.x, max_y);
+            } else if y_from_spring && target_y != self.y {
+                self.y = target_y;
+                self.last_presented_y = target_y;
+                if !self.virtual_only {
+                    with_programmatic_update(|| unsafe {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            None,
+                            self.x,
+                            target_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    });
                 }
-                if self.current_interval_ms != self.base_interval_ms {
-                    self.update_timer_speed();
-                }
+            } else if !y_from_spring && self.y != surf_floor_y && self.physics.is_grounded {
+                self.move_to(self.x, surf_floor_y);
             }
             return;
         }
+
+        let prev_y = self.physics.exact_y;
 
         // Apply gravity: 2200 px/s^2, clamp to 3500 px/s terminal velocity to prevent tunneling
         self.physics.vy = (self.physics.vy + 2200.0 * dt).min(3500.0);
@@ -431,34 +744,35 @@ impl Overlay {
 
         // Bounce on left/right screen edges with multi-monitor pass-through
         let wall_restitution = if self.physics.bouncy { 0.65 } else { 0.20 };
-        let test_y = (self.y + self.height / 2).clamp(work.top, work.bottom - 1);
         if self.physics.exact_x < min_x as f64 {
-            let has_left_monitor = unsafe {
-                let pt = windows::Win32::Foundation::POINT { x: min_x - 10, y: test_y };
-                let mon = windows::Win32::Graphics::Gdi::MonitorFromPoint(pt, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL);
-                !mon.0.is_null()
-            };
+            let has_left_monitor = Self::has_adjacent_monitor(cur_mon, cur_mon_rect.left - 10, test_y);
             if !has_left_monitor {
                 self.physics.exact_x = min_x as f64;
                 if self.physics.vx < 0.0 {
                     self.physics.vx = -self.physics.vx * wall_restitution;
                 }
-                if self.physics.vx > 10.0 {
+                if self.physics.vx > 10.0
+                    && self
+                        .pet
+                        .as_ref()
+                        .map_or(true, |p| p.pack.manifest.behavior.flip_sprite_when_left)
+                {
                     self.flip_x = true;
                 }
             }
         } else if self.physics.exact_x > max_x as f64 {
-            let has_right_monitor = unsafe {
-                let pt = windows::Win32::Foundation::POINT { x: max_x + self.width + 10, y: test_y };
-                let mon = windows::Win32::Graphics::Gdi::MonitorFromPoint(pt, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL);
-                !mon.0.is_null()
-            };
+            let has_right_monitor = Self::has_adjacent_monitor(cur_mon, cur_mon_rect.right + 10, test_y);
             if !has_right_monitor {
                 self.physics.exact_x = max_x as f64;
                 if self.physics.vx > 0.0 {
                     self.physics.vx = -self.physics.vx * wall_restitution;
                 }
-                if self.physics.vx < -10.0 {
+                if self.physics.vx < -10.0
+                    && self
+                        .pet
+                        .as_ref()
+                        .map_or(true, |p| p.pack.manifest.behavior.flip_sprite_when_left)
+                {
                     self.flip_x = false;
                 }
             }
@@ -471,8 +785,38 @@ impl Overlay {
             self.physics.vy = self.physics.vy.abs() * ceiling_restitution;
         }
 
+        // Landing on foreground active window top edge while falling downward
+        let allow_perch = self.pet.as_ref().is_some_and(|p| {
+            p.unique_enabled
+                && (p.pack.manifest.events.perch_active_window
+                    || p.pack
+                        .manifest
+                        .behavior_trees
+                        .iter()
+                        .any(|b| b.enabled && b.root.uses_active_window()))
+        });
+        if allow_perch && self.physics.vy > 0.0 {
+            if let Some(fg) = self.cached_fg_rect {
+                let win_floor = (fg.top - self.height).clamp(min_y, max_y) as f64;
+                let cx = self.physics.exact_x + (self.width as f64) * 0.5;
+                if cx >= fg.left as f64
+                    && cx <= fg.right as f64
+                    && prev_y <= win_floor + 12.0
+                    && self.physics.exact_y >= win_floor
+                {
+                    self.physics.exact_y = win_floor;
+                    self.physics.vy = 0.0;
+                    self.physics.vx *= 0.3;
+                    self.physics.is_grounded = true;
+                    self.perched_on_window = true;
+                    self.physics.spring_amp = 4.0;
+                    self.physics.spring_phase = 0.0;
+                }
+            }
+        }
+
         // Landing on floor (taskbar top edge) - only when moving downward
-        if self.physics.exact_y >= max_y as f64 && self.physics.vy > 0.0 {
+        if !self.physics.is_grounded && self.physics.exact_y >= max_y as f64 && self.physics.vy > 0.0 {
             self.physics.exact_y = max_y as f64;
             let impact_speed = self.physics.vy;
 
@@ -507,20 +851,50 @@ impl Overlay {
             }
         }
 
+        if let Some(ref mut pet) = self.pet {
+            let res = pet.step(
+                dt,
+                false,
+                self.physics.is_grounded,
+                self.physics.vx,
+                self.physics.vy,
+                false,
+                false,
+                &env,
+            );
+            let fx_dx = pet.fx_dx;
+            let fx_dy = pet.fx_dy;
+            let fx_alpha = pet.fx_alpha_mul;
+            self.fx_dx = fx_dx;
+            self.fx_dy = fx_dy;
+            let mut need_present = false;
+            if (self.fx_alpha_mul - fx_alpha).abs() > 0.015 {
+                self.fx_alpha_mul = fx_alpha;
+                need_present = true;
+            }
+            if let Some(st) = res.new_state {
+                self.apply_pet_state(st);
+            } else if need_present {
+                self.present();
+            }
+        }
+
         let new_ix = self.physics.exact_x.round() as i32;
         let new_iy = self.physics.exact_y.round() as i32;
-        if new_ix != self.x || new_iy != self.y {
-            self.x = new_ix;
-            self.y = new_iy;
-            self.last_presented_x = new_ix;
-            self.last_presented_y = new_iy;
+        self.x = new_ix;
+        self.y = new_iy;
+        let draw_x = new_ix + self.fx_dx;
+        let draw_y = new_iy + self.fx_dy;
+        if draw_x != self.last_presented_x || draw_y != self.last_presented_y {
+            self.last_presented_x = draw_x;
+            self.last_presented_y = draw_y;
             if !self.virtual_only {
                 with_programmatic_update(|| unsafe {
                     let _ = SetWindowPos(
                         self.hwnd,
                         None,
-                        new_ix,
-                        new_iy,
+                        draw_x,
+                        draw_y,
                         0,
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -545,23 +919,28 @@ impl Overlay {
 
         let now = std::time::Instant::now();
 
-        // 1. Physics update tick (if enabled)
-        if self.physics.enabled {
+        // 1. Physics & Pet AI update tick
+        if self.physics.enabled || self.pet.is_some() {
             let dt = (now.duration_since(self.physics.last_tick).as_secs_f64()).clamp(0.001, 0.050);
             self.physics.last_tick = now;
             self.tick_physics(dt);
         }
 
         // 2. Animation presentation tick
-        if self.frames.frames.is_empty() {
+        if !self.provider.is_animated() {
             return;
         }
         if now < self.next_due {
             return;
         }
-        let delay = self.frames.frames[self.index].delay_ms.max(16) as u64;
-        self.next_due = now + std::time::Duration::from_millis(delay);
-        self.index = (self.index + 1) % self.frames.frames.len();
+        let delay = self.provider.advance().max(16) as u64;
+        self.total_frames = self.provider.total_frames();
+        let delay_dur = std::time::Duration::from_millis(delay);
+        if now.saturating_duration_since(self.next_due) > std::time::Duration::from_millis(500) {
+            self.next_due = now + delay_dur;
+        } else {
+            self.next_due += delay_dur;
+        }
         self.present();
     }
 
@@ -570,10 +949,10 @@ impl Overlay {
         if self.virtual_only || self.bits.is_null() {
             return;
         }
-        if self.frames.frames.is_empty() {
+        if self.total_frames == 0 {
             return;
         }
-        let frame = &self.frames.frames[self.index];
+        let frame = self.provider.current_frame();
 
         let needed = self.row_bytes * self.height as usize;
         unsafe {
@@ -593,23 +972,45 @@ impl Overlay {
                     let needed_src = needed.min(frame.bgra.len());
                     dst[..needed_src].copy_from_slice(&frame.bgra[..needed_src]);
                 }
-            } else if self.smooth {
-                crate::media::resample_bilinear_into(
-                    &frame.bgra,
-                    frame.width,
-                    frame.height,
-                    dst,
-                    self.width as u32,
-                    self.height as u32,
-                );
             } else {
-                crate::media::resample_nearest_into(
-                    &frame.bgra,
-                    frame.width,
-                    frame.height,
+                if self.smooth {
+                    crate::media::resample_bilinear_into(
+                        &frame.bgra,
+                        frame.width,
+                        frame.height,
+                        dst,
+                        self.width as u32,
+                        self.height as u32,
+                    );
+                } else {
+                    crate::media::resample_nearest_into(
+                        &frame.bgra,
+                        frame.width,
+                        frame.height,
+                        dst,
+                        self.width as u32,
+                        self.height as u32,
+                    );
+                }
+                if self.bottom_up {
+                    let h = self.height as usize;
+                    let rb = self.row_bytes;
+                    for y in 0..(h / 2) {
+                        let top_start = y * rb;
+                        let bot_start = (h - 1 - y) * rb;
+                        let (top_half, bot_half) = dst.split_at_mut(bot_start);
+                        top_half[top_start..top_start + rb].swap_with_slice(&mut bot_half[..rb]);
+                    }
+                }
+            }
+
+            // Zero-copy in-place Chroma Key on the single DIB section slice
+            if self.chroma.enabled {
+                crate::media::apply_chroma_key_inplace(
                     dst,
-                    self.width as u32,
-                    self.height as u32,
+                    self.width as usize,
+                    self.height as usize,
+                    &self.chroma,
                 );
             }
         }
@@ -630,11 +1031,13 @@ impl Overlay {
 
         let size = SIZE { cx: self.width, cy: self.height };
         let pt_src = POINT { x: 0, y: 0 };
-        let position_changed = self.x != self.last_presented_x || self.y != self.last_presented_y;
-        let pt_dst = POINT { x: self.x, y: self.y };
+        let draw_x = self.x + self.fx_dx;
+        let draw_y = self.y + self.fx_dy;
+        let position_changed = draw_x != self.last_presented_x || draw_y != self.last_presented_y;
+        let pt_dst = POINT { x: draw_x, y: draw_y };
         let ppt_dst: Option<*const POINT> = if position_changed {
-            self.last_presented_x = self.x;
-            self.last_presented_y = self.y;
+            self.last_presented_x = draw_x;
+            self.last_presented_y = draw_y;
             Some(&pt_dst)
         } else {
             None
@@ -642,7 +1045,7 @@ impl Overlay {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: (self.alpha.clamp(0.0, 1.0) * 255.0) as u8,
+            SourceConstantAlpha: ((self.alpha * self.fx_alpha_mul).clamp(0.0, 1.0) * 255.0) as u8,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
 
@@ -669,6 +1072,8 @@ impl Overlay {
     pub fn move_to(&mut self, x: i32, y: i32) {
         self.x = x;
         self.y = y;
+        self.last_presented_x = x;
+        self.last_presented_y = y;
         self.physics.exact_x = x as f64;
         self.physics.exact_y = y as f64;
         if self.virtual_only {
@@ -685,12 +1090,13 @@ impl Overlay {
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         });
-        self.present();
     }
 
     pub fn set_alpha(&mut self, alpha: f32) {
         self.alpha = alpha.clamp(0.0, 1.0);
-        self.present();
+        if self.visible {
+            self.present();
+        }
     }
 
     pub fn set_always_on_top(&mut self, value: bool) {
@@ -699,7 +1105,7 @@ impl Overlay {
     }
 
     pub fn apply_topmost(&self) {
-        if self.virtual_only || !topmost_enabled() {
+        if self.virtual_only || !topmost_enabled() || CONTEXT_MENU_OPEN.load(Ordering::Acquire) {
             return;
         }
         with_programmatic_update(|| unsafe {
@@ -809,8 +1215,8 @@ impl Overlay {
         let screen_h = (work.bottom - work.top).max(480);
         self.screen_h = screen_h;
         let (new_w, new_h) = compute_dimensions(
-            self.raw_frames.width,
-            self.raw_frames.height,
+            self.native_width,
+            self.native_height,
             screen_h,
             new_scale,
         );
@@ -993,10 +1399,10 @@ impl OverlayManager {
         self.overlays.keys().copied().collect()
     }
 
-    /// Creates a new overlay window showing the given animation.
+    /// Creates a new overlay window showing the given animation provider.
     pub fn create(
         &mut self,
-        raw_frames: Arc<FrameSet>,
+        provider: FrameProvider,
         x: i32,
         y: i32,
         fps: i32,
@@ -1010,15 +1416,9 @@ impl OverlayManager {
         label: String,
     ) -> Result<OverlayId, String> {
         ensure_class(self.hinstance)?;
-        if raw_frames.frames.is_empty() {
+        if provider.total_frames() == 0 {
             return Err("animation has no frames".into());
         }
-
-        let active_frames = if chroma.enabled {
-            Arc::new(apply_chroma_key(&raw_frames, &chroma))
-        } else {
-            raw_frames.clone()
-        };
 
         let id = self.next_id;
         self.next_id += 1;
@@ -1034,9 +1434,15 @@ impl OverlayManager {
         } else {
             unsafe { GetSystemMetrics(SM_CYSCREEN) }
         };
+
+        let native_width = provider.width();
+        let native_height = provider.height();
+        let total_frames = provider.total_frames();
+        let source = provider.source().to_string();
+
         let (width, height) = compute_dimensions(
-            raw_frames.width,
-            raw_frames.height,
+            native_width,
+            native_height,
             screen_h,
             scale,
         );
@@ -1048,9 +1454,11 @@ impl OverlayManager {
             let overlay = Overlay {
                 id,
                 hwnd: HWND::default(),
-                raw_frames: raw_frames.clone(),
-                frames: active_frames,
-                index: 0,
+                provider,
+                native_width,
+                native_height,
+                total_frames,
+                source,
                 x,
                 y,
                 last_presented_x: i32::MIN,
@@ -1065,6 +1473,14 @@ impl OverlayManager {
                     exact_y: y as f64,
                     ..Default::default()
                 },
+                pet: None,
+                fx_dx: 0,
+                fx_dy: 0,
+                fx_alpha_mul: 1.0,
+                perched_on_window: false,
+                cached_fg_rect: None,
+                last_env_probe: std::time::Instant::now(),
+                last_perch_hop: std::time::Instant::now(),
                 chroma,
                 screen_h,
                 alpha: 1.0,
@@ -1177,9 +1593,11 @@ impl OverlayManager {
         let overlay = Overlay {
             id,
             hwnd,
-            raw_frames: raw_frames.clone(),
-            frames: active_frames,
-            index: 0,
+            provider,
+            native_width,
+            native_height,
+            total_frames,
+            source,
             x,
             y,
             last_presented_x: i32::MIN,
@@ -1194,6 +1612,14 @@ impl OverlayManager {
                 exact_y: y as f64,
                 ..Default::default()
             },
+            pet: None,
+            fx_dx: 0,
+            fx_dy: 0,
+            fx_alpha_mul: 1.0,
+            perched_on_window: false,
+            cached_fg_rect: None,
+            last_env_probe: std::time::Instant::now(),
+            last_perch_hop: std::time::Instant::now(),
             chroma,
             screen_h,
             alpha: 1.0,
@@ -1218,13 +1644,89 @@ impl OverlayManager {
 
         self.overlays.insert(id, overlay);
         if let Some(overlay) = self.overlays.get_mut(&id) {
-            overlay.next_due = std::time::Instant::now();
+            let initial_delay = overlay.provider.current_frame().delay_ms.max(16) as u64;
+            overlay.next_due = std::time::Instant::now() + std::time::Duration::from_millis(initial_delay);
             overlay.present();
             overlay.set_visible(true);
             overlay.apply_topmost();
             if overlay.physics.enabled {
                 overlay.update_timer_speed();
             }
+        }
+        Ok(id)
+    }
+
+    /// Convenience helper to create an overlay from an in-memory FrameSet.
+    #[allow(dead_code)]
+    pub fn create_from_frames(
+        &mut self,
+        raw_frames: Arc<FrameSet>,
+        x: i32,
+        y: i32,
+        fps: i32,
+        scale: f64,
+        smooth: bool,
+        always_on_top: bool,
+        click_through: bool,
+        physics: bool,
+        bouncy: bool,
+        chroma: ChromaKeyConfig,
+        label: String,
+    ) -> Result<OverlayId, String> {
+        self.create(
+            FrameProvider::from_frames(raw_frames),
+            x,
+            y,
+            fps,
+            scale,
+            smooth,
+            always_on_top,
+            click_through,
+            physics,
+            bouncy,
+            chroma,
+            label,
+        )
+    }
+
+    /// Creates a desktop Pet overlay backed by a `.opanim` `PetPack` and `PetRuntime`.
+    pub fn create_pet(
+        &mut self,
+        pack: crate::pet::PetPack,
+        x: i32,
+        y: i32,
+        scale: f64,
+        smooth: bool,
+        always_on_top: bool,
+        click_through: bool,
+        bouncy: bool,
+        unique_enabled: bool,
+        chroma: ChromaKeyConfig,
+        label: String,
+    ) -> Result<OverlayId, String> {
+        let initial_frames = pack.frames_for(crate::pet::PetStateKind::Idle);
+        let initial_fps = pack
+            .fps_overrides
+            .get(&crate::pet::PetStateKind::Idle)
+            .copied()
+            .unwrap_or(12);
+        let provider = FrameProvider::from_frames(initial_frames);
+        let id = self.create(
+            provider,
+            x,
+            y,
+            initial_fps,
+            scale,
+            smooth,
+            always_on_top,
+            click_through,
+            true,
+            bouncy,
+            chroma,
+            label,
+        )?;
+        if let Some(overlay) = self.overlays.get_mut(&id) {
+            overlay.pet = Some(crate::pet::PetRuntime::new(pack, unique_enabled));
         }
         Ok(id)
     }
@@ -1255,49 +1757,106 @@ impl OverlayManager {
         }
     }
 
+    /// Returns true if any visible overlay needs per-frame animation, physics, or pet AI updates.
+    pub fn has_active_animation_or_physics(&self) -> bool {
+        self.overlays
+            .values()
+            .any(|o| o.visible && (o.provider.is_animated() || o.physics.enabled || o.pet.is_some()))
+    }
+
+    /// Returns true if any visible overlay has `always_on_top` enabled.
+    pub fn has_visible_topmost(&self) -> bool {
+        self.overlays.values().any(|o| o.visible && o.always_on_top)
+    }
+
     /// Re-asserts the always-on-top flag; other windows can steal the
     /// top-most position, so this runs on a slow watchdog.
-    /// If an external application is in exclusive/borderless fullscreen,
-    /// we skip re-asserting topmost so we never interrupt gameplay or cause fullscreen minimization.
+    /// Yields to context/popup menus (`#32768`, `OpenAnimaPixelMenu`),
+    /// Windows Shell popups (Start / Taskbar JumpList), and external fullscreen games,
+    /// while staying visible over OpenAnima's own control window when `always_on_top` is enabled.
     pub fn enforce_topmost(&mut self) {
+        if CONTEXT_MENU_OPEN.load(Ordering::Acquire) || !self.has_visible_topmost() {
+            return;
+        }
+        // Yield while any Win32 context/popup menu (#32768), custom pixel menu, or shell JumpList is active
+        let popup_open = unsafe {
+            FindWindowW(w!("#32768"), None)
+                .map(|h| !h.0.is_null() && IsWindowVisible(h).as_bool())
+                .unwrap_or(false)
+                || is_shell_popup_foreground()
+        };
+        if popup_open {
+            for overlay in self.overlays.values() {
+                if overlay.visible && overlay.always_on_top && !overlay.virtual_only {
+                    with_programmatic_update(|| unsafe {
+                        let _ = SetWindowPos(
+                            overlay.hwnd,
+                            HWND_NOTOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+                        );
+                    });
+                }
+            }
+            return;
+        }
+
         if is_foreground_fullscreen_external(&self.overlays) {
             return;
         }
         for overlay in self.overlays.values() {
-            if overlay.always_on_top {
+            if overlay.visible && overlay.always_on_top {
                 overlay.apply_topmost();
             }
         }
     }
 }
 
-fn is_foreground_fullscreen_external(overlays: &HashMap<OverlayId, Overlay>) -> bool {
+fn is_shell_popup_foreground() -> bool {
     unsafe {
         let fg = GetForegroundWindow();
-        if fg.0.is_null() {
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
             return false;
         }
+        let mut class_buf = [0u16; 128];
+        let len = GetClassNameW(fg, &mut class_buf);
+        if len <= 0 {
+            return false;
+        }
+        let class_str = String::from_utf16_lossy(&class_buf[..len as usize]);
+        matches!(
+            class_str.as_str(),
+            "Windows.UI.Core.CoreWindow" | "OpenAnimaPixelMenu" | "NotifyIconOverflowWindow"
+        )
+    }
+}
 
-        // Never consider shell desktop or root desktop window as fullscreen game
+fn get_external_foreground_window_rect(ignore_hwnd: HWND) -> Option<(RECT, bool)> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg == ignore_hwnd {
+            return None;
+        }
+
         let shell = GetShellWindow();
         let desktop = GetDesktopWindow();
         if fg == shell || fg == desktop {
-            return false;
+            return None;
         }
 
-        // Never treat any window of our own process as an external fullscreen app
         let mut pid = 0u32;
         GetWindowThreadProcessId(fg, Some(&mut pid));
-        if pid == std::process::id() || overlays.values().any(|o| o.hwnd == fg) {
-            return false;
+        if pid == std::process::id() {
+            return None;
         }
 
-        // Must be visible and not minimized
         if !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
-            return false;
+            return None;
         }
 
-        // Filter out Windows shell desktop, taskbars, etc.
         let mut class_buf = [0u16; 256];
         let len = GetClassNameW(fg, &mut class_buf);
         if len > 0 {
@@ -1306,35 +1865,35 @@ fn is_foreground_fullscreen_external(overlays: &HashMap<OverlayId, Overlay>) -> 
                 class_str.as_str(),
                 "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
             ) {
-                return false;
+                return None;
             }
-        }
-
-        // Filter out regular maximized windows with a title bar (WS_CAPTION).
-        // Fullscreen games run borderless or exclusive and strip WS_CAPTION.
-        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
-        if (style & WS_CAPTION.0) == WS_CAPTION.0 {
-            return false;
         }
 
         let mut rect = RECT::default();
         if GetWindowRect(fg, &mut rect).is_err() {
-            return false;
+            return None;
         }
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
         let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        let is_fullscreen = if !has_caption && GetMonitorInfoW(hmon, &mut mi).as_bool() {
             rect.left <= mi.rcMonitor.left
                 && rect.top <= mi.rcMonitor.top
                 && rect.right >= mi.rcMonitor.right
                 && rect.bottom >= mi.rcMonitor.bottom
         } else {
             false
-        }
+        };
+        Some((rect, is_fullscreen))
     }
+}
+
+fn is_foreground_fullscreen_external(_overlays: &HashMap<OverlayId, Overlay>) -> bool {
+    matches!(get_external_foreground_window_rect(HWND::default()), Some((_, true)))
 }
 
 impl Default for OverlayManager {
@@ -1369,7 +1928,6 @@ fn ensure_class(hinstance: HINSTANCE) -> Result<(), String> {
     Ok(())
 }
 
-const IDM_HEADER: usize = 0;
 const IDM_SCALE_10: usize = 101;
 const IDM_SCALE_15: usize = 102;
 const IDM_SCALE_20: usize = 103;
@@ -1388,36 +1946,28 @@ const IDM_TOGGLE_CLICKTHROUGH: usize = 303;
 const IDM_TOGGLE_PHYSICS: usize = 304;
 const IDM_TOGGLE_BOUNCY: usize = 305;
 
+const IDM_PET_TOGGLE_UNIQUE: usize = 320;
+const IDM_PET_TOGGLE_FLEE: usize = 321;
+const IDM_PET_TOGGLE_PERCH: usize = 322;
+const IDM_PET_ACT_JUMP: usize = 330;
+const IDM_PET_ACT_WALK: usize = 331;
+const IDM_PET_ACT_IDLE: usize = 332;
+const IDM_PET_ACT_SLEEP: usize = 333;
+const IDM_PET_ACT_FLIP: usize = 334;
+const IDM_PET_CLICK_JUMP: usize = 340;
+const IDM_PET_CLICK_FLIP: usize = 341;
+const IDM_PET_CLICK_SLEEP: usize = 342;
+const IDM_PET_CLICK_NONE: usize = 343;
+
 const IDM_HIDE: usize = 401;
 const IDM_CLOSE: usize = 402;
 
 const IDM_OPEN_SETTINGS: usize = 501;
 
-unsafe fn add_menu_item(hmenu: HMENU, id: usize, text: &str, flags: MENU_ITEM_FLAGS) {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let _ = AppendMenuW(hmenu, flags, id, PCWSTR(wide.as_ptr()));
-}
-
-unsafe fn add_separator(hmenu: HMENU) {
-    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-}
-
-unsafe fn add_submenu(hmenu: HMENU, sub: HMENU, text: &str) {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let _ = AppendMenuW(hmenu, MF_POPUP, sub.0 as usize, PCWSTR(wide.as_ptr()));
-}
-
-unsafe fn add_menu_check(hmenu: HMENU, id: usize, text: &str, checked: bool) {
-    let flag = if checked { MF_CHECKED } else { MF_UNCHECKED };
-    add_menu_item(hmenu, id, text, MF_STRING | flag);
-}
-
-unsafe fn add_menu_radio(hmenu: HMENU, id: usize, text: &str, checked: bool) {
-    let flag = if checked { MF_CHECKED } else { MF_UNCHECKED };
-    add_menu_item(hmenu, id, text, MF_STRING | flag);
-}
-
 fn open_ui_settings_window() {
+    if crate::ui::request_show_ui_window() {
+        return;
+    }
     unsafe {
         let msg_name = windows::core::w!("OpenAnima_ShowWindow");
         let msg = RegisterWindowMessageW(PCWSTR(msg_name.as_ptr()));
@@ -1437,13 +1987,6 @@ fn open_ui_settings_window() {
                     let _ = SetForegroundWindow(wnd);
                     return;
                 }
-            }
-        }
-
-        if let Ok(mut exe_path) = std::env::current_exe() {
-            exe_path.set_file_name("OpenAnima.UI.exe");
-            if exe_path.exists() {
-                let _ = std::process::Command::new(exe_path).spawn();
             }
         }
     }
@@ -1469,12 +2012,31 @@ unsafe fn show_overlay_context_menu(hwnd: HWND, pt: POINT) {
         return;
     }
 
-    let (label, scale, alpha, always_on_top, click_through, flip_x, physics_enabled, bouncy_enabled) = {
+    let (
+        label,
+        scale,
+        alpha,
+        always_on_top,
+        click_through,
+        flip_x,
+        physics_enabled,
+        bouncy_enabled,
+        pet_info,
+    ) = {
         let mgr = &mut *manager;
         let overlay = match mgr.overlays.get_mut(&id) {
             Some(o) => o,
             None => return,
         };
+        let pet_info = overlay.pet.as_ref().map(|p| {
+            (
+                p.state,
+                p.unique_enabled,
+                p.pack.manifest.events.flee_cursor,
+                p.pack.manifest.events.perch_active_window,
+                p.pack.manifest.events.click_reaction,
+            )
+        });
         (
             overlay.label.clone(),
             overlay.scale,
@@ -1484,95 +2046,206 @@ unsafe fn show_overlay_context_menu(hwnd: HWND, pt: POINT) {
             overlay.flip_x,
             overlay.physics.enabled,
             overlay.physics.bouncy,
+            pet_info,
         )
     };
 
     let ru = is_russian_locale();
-
-    let hmenu = match CreatePopupMenu() {
-        Ok(m) => m,
-        Err(_) => return,
-    };
-
     let current_pct = (scale * 100.0).round() as i32;
     let current_alpha_pct = (alpha * 100.0).round() as i32;
 
-    // Submenu: Scale
-    let scale_menu = CreatePopupMenu().unwrap_or_default();
-    add_menu_radio(scale_menu, IDM_SCALE_10, if ru { "10% экрана (Мини)" } else { "10% screen (Mini)" }, current_pct == 10);
-    add_menu_radio(scale_menu, IDM_SCALE_15, if ru { "15% экрана" } else { "15% screen" }, current_pct == 15);
-    add_menu_radio(scale_menu, IDM_SCALE_20, if ru { "20% экрана (Стандарт)" } else { "20% screen (Standard)" }, current_pct == 20);
-    add_menu_radio(scale_menu, IDM_SCALE_30, if ru { "30% экрана" } else { "30% screen" }, current_pct == 30);
-    add_menu_radio(scale_menu, IDM_SCALE_50, if ru { "50% экрана (Большой)" } else { "50% screen (Large)" }, current_pct == 50);
-    add_menu_radio(scale_menu, IDM_SCALE_100, if ru { "100% экрана (Во весь экран)" } else { "100% screen (Full size)" }, current_pct == 100);
+    use crate::ui::pixel_menu::{show_pixel_popup_menu, PixelMenuItem};
+    let mut items: Vec<PixelMenuItem> = Vec::new();
 
-    // Submenu: Alpha
-    let alpha_menu = CreatePopupMenu().unwrap_or_default();
-    add_menu_radio(alpha_menu, IDM_ALPHA_100, if ru { "100% (Непрозрачно)" } else { "100% (Opaque)" }, current_alpha_pct >= 95);
-    add_menu_radio(alpha_menu, IDM_ALPHA_85, "85%", (80..95).contains(&current_alpha_pct));
-    add_menu_radio(alpha_menu, IDM_ALPHA_70, "70%", (60..80).contains(&current_alpha_pct));
-    add_menu_radio(alpha_menu, IDM_ALPHA_50, if ru { "50% (Полупрозрачно)" } else { "50% (Semi-transparent)" }, current_alpha_pct < 60);
-
-    // Header with animation name
+    // Header with animation / pet name + current state
     let filename = std::path::Path::new(&label)
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(&label);
-    let header_text = format!("🐱 {}", filename);
-    add_menu_item(hmenu, IDM_HEADER, &header_text, MF_DISABLED | MF_GRAYED);
-    add_separator(hmenu);
-
-    // Submenus
-    let scale_title = if ru {
-        format!("Масштаб (сейчас {}%)", current_pct)
+    let header_text = if let Some((st, ..)) = pet_info {
+        format!("{} [{}]", filename, st.display_upper())
     } else {
-        format!("Scale (currently {}%)", current_pct)
+        filename.to_string()
     };
-    add_submenu(hmenu, scale_menu, &scale_title);
+    items.push(PixelMenuItem::Header { text: header_text });
+    items.push(PixelMenuItem::Separator);
 
-    let alpha_title = if ru {
-        format!("Прозрачность (сейчас {}%)", current_alpha_pct)
-    } else {
-        format!("Opacity (currently {}%)", current_alpha_pct)
-    };
-    add_submenu(hmenu, alpha_menu, &alpha_title);
-    add_separator(hmenu);
+    // Submenu: Scale
+    items.push(PixelMenuItem::Submenu {
+        text: if ru {
+            format!("Масштаб (сейчас {}%)", current_pct)
+        } else {
+            format!("Scale (currently {}%)", current_pct)
+        },
+        children: vec![
+            PixelMenuItem::Action { id: IDM_SCALE_10, text: if ru { "10% экрана (Мини)" } else { "10% screen (Mini)" }.into(), checked: None, radio: Some(current_pct == 10) },
+            PixelMenuItem::Action { id: IDM_SCALE_15, text: if ru { "15% экрана" } else { "15% screen" }.into(), checked: None, radio: Some(current_pct == 15) },
+            PixelMenuItem::Action { id: IDM_SCALE_20, text: if ru { "20% экрана (Стандарт)" } else { "20% screen (Standard)" }.into(), checked: None, radio: Some(current_pct == 20) },
+            PixelMenuItem::Action { id: IDM_SCALE_30, text: if ru { "30% экрана" } else { "30% screen" }.into(), checked: None, radio: Some(current_pct == 30) },
+            PixelMenuItem::Action { id: IDM_SCALE_50, text: if ru { "50% экрана (Большой)" } else { "50% screen (Large)" }.into(), checked: None, radio: Some(current_pct == 50) },
+            PixelMenuItem::Action { id: IDM_SCALE_100, text: if ru { "100% экрана (Во весь экран)" } else { "100% screen (Full size)" }.into(), checked: None, radio: Some(current_pct == 100) },
+        ],
+    });
+
+    // Submenu: Alpha
+    items.push(PixelMenuItem::Submenu {
+        text: if ru {
+            format!("Прозрачность (сейчас {}%)", current_alpha_pct)
+        } else {
+            format!("Opacity (currently {}%)", current_alpha_pct)
+        },
+        children: vec![
+            PixelMenuItem::Action { id: IDM_ALPHA_100, text: if ru { "100% (Непрозрачно)" } else { "100% (Opaque)" }.into(), checked: None, radio: Some(current_alpha_pct >= 95) },
+            PixelMenuItem::Action { id: IDM_ALPHA_85, text: "85%".into(), checked: None, radio: Some((80..95).contains(&current_alpha_pct)) },
+            PixelMenuItem::Action { id: IDM_ALPHA_70, text: "70%".into(), checked: None, radio: Some((60..80).contains(&current_alpha_pct)) },
+            PixelMenuItem::Action { id: IDM_ALPHA_50, text: if ru { "50% (Полупрозрачно)" } else { "50% (Semi-transparent)" }.into(), checked: None, radio: Some(current_alpha_pct < 60) },
+        ],
+    });
+    items.push(PixelMenuItem::Separator);
+
+    // Pet-specific interactive menu items & submenus
+    if let Some((cur_st, unique_on, flee_on, perch_on, click_mode)) = pet_info {
+        use crate::pet::behavior::ClickReaction;
+        use crate::pet::PetStateKind;
+
+        items.push(PixelMenuItem::Action {
+            id: IDM_PET_TOGGLE_UNIQUE,
+            text: if ru { "Уникальные эффекты и Blueprint" } else { "Unique FX & Blueprint" }.into(),
+            checked: Some(unique_on),
+            radio: None,
+        });
+        items.push(PixelMenuItem::Action {
+            id: IDM_PET_TOGGLE_FLEE,
+            text: if ru { "Убегать от курсора" } else { "Flee from cursor" }.into(),
+            checked: Some(flee_on),
+            radio: None,
+        });
+        items.push(PixelMenuItem::Action {
+            id: IDM_PET_TOGGLE_PERCH,
+            text: if ru { "Сидеть поверх активного окна" } else { "Perch on active window" }.into(),
+            checked: Some(perch_on),
+            radio: None,
+        });
+        items.push(PixelMenuItem::Submenu {
+            text: if ru { "Команда / Состояние" } else { "Pet Action / State" }.into(),
+            children: vec![
+                PixelMenuItem::Action { id: IDM_PET_ACT_JUMP, text: if ru { "Прыгнуть (Jump)" } else { "Jump" }.into(), checked: None, radio: Some(cur_st == PetStateKind::Jump) },
+                PixelMenuItem::Action { id: IDM_PET_ACT_WALK, text: if ru { "Гулять (Walk)" } else { "Walk" }.into(), checked: None, radio: Some(cur_st == PetStateKind::Walk) },
+                PixelMenuItem::Action { id: IDM_PET_ACT_IDLE, text: if ru { "Стоять (Idle)" } else { "Idle" }.into(), checked: None, radio: Some(cur_st == PetStateKind::Idle) },
+                PixelMenuItem::Action { id: IDM_PET_ACT_SLEEP, text: if ru { "Спать (Sleep)" } else { "Sleep" }.into(), checked: None, radio: Some(cur_st == PetStateKind::Sleep) },
+                PixelMenuItem::Action { id: IDM_PET_ACT_FLIP, text: if ru { "Развернуться (Flip)" } else { "Flip" }.into(), checked: None, radio: Some(cur_st == PetStateKind::Flip) },
+            ],
+        });
+        items.push(PixelMenuItem::Submenu {
+            text: if ru { "Реакция на клик" } else { "On Click Reaction" }.into(),
+            children: vec![
+                PixelMenuItem::Action { id: IDM_PET_CLICK_JUMP, text: if ru { "Прыжок" } else { "Jump" }.into(), checked: None, radio: Some(click_mode == ClickReaction::Jump) },
+                PixelMenuItem::Action { id: IDM_PET_CLICK_FLIP, text: if ru { "Разворот" } else { "Flip" }.into(), checked: None, radio: Some(click_mode == ClickReaction::Flip) },
+                PixelMenuItem::Action { id: IDM_PET_CLICK_SLEEP, text: if ru { "Сон / Проснуться" } else { "Toggle Sleep" }.into(), checked: None, radio: Some(click_mode == ClickReaction::SleepToggle) },
+                PixelMenuItem::Action { id: IDM_PET_CLICK_NONE, text: if ru { "Ничего" } else { "None" }.into(), checked: None, radio: Some(click_mode == ClickReaction::None) },
+            ],
+        });
+        items.push(PixelMenuItem::Separator);
+    }
 
     // Toggles
-    add_menu_check(hmenu, IDM_TOGGLE_TOPMOST, if ru { "Поверх всех окон" } else { "Always on top" }, always_on_top);
-    add_menu_check(hmenu, IDM_TOGGLE_FLIP, if ru { "Отразить зеркально (По горизонтали)" } else { "Flip horizontally" }, flip_x);
-    add_menu_check(hmenu, IDM_TOGGLE_CLICKTHROUGH, if ru { "Клик насквозь (Click-through)" } else { "Click-through" }, click_through);
-    add_menu_check(hmenu, IDM_TOGGLE_PHYSICS, if ru { "⚡ Физика и гравитация (по умолчанию выкл)" } else { "⚡ Physics & gravity (off by default)" }, physics_enabled);
-    if physics_enabled {
-        add_menu_check(hmenu, IDM_TOGGLE_BOUNCY, if ru { "🌀 Пружинящий отскок (Spring bounce)" } else { "🌀 Spring bounce" }, bouncy_enabled);
+    items.push(PixelMenuItem::Action {
+        id: IDM_TOGGLE_TOPMOST,
+        text: if ru { "Поверх всех окон" } else { "Always on top" }.into(),
+        checked: Some(always_on_top),
+        radio: None,
+    });
+    items.push(PixelMenuItem::Action {
+        id: IDM_TOGGLE_FLIP,
+        text: if ru { "Отразить зеркально (По горизонтали)" } else { "Flip horizontally" }.into(),
+        checked: Some(flip_x),
+        radio: None,
+    });
+    items.push(PixelMenuItem::Action {
+        id: IDM_TOGGLE_CLICKTHROUGH,
+        text: if ru { "Клик насквозь (Click-through)" } else { "Click-through" }.into(),
+        checked: Some(click_through),
+        radio: None,
+    });
+    if pet_info.is_some() {
+        items.push(PixelMenuItem::Action {
+            id: IDM_TOGGLE_BOUNCY,
+            text: if ru { "Пружинящий отскок (Spring bounce)" } else { "Spring bounce" }.into(),
+            checked: Some(bouncy_enabled),
+            radio: None,
+        });
+    } else {
+        items.push(PixelMenuItem::Action {
+            id: IDM_TOGGLE_PHYSICS,
+            text: if ru { "Физика и гравитация" } else { "Physics & gravity" }.into(),
+            checked: Some(physics_enabled),
+            radio: None,
+        });
+        if physics_enabled {
+            items.push(PixelMenuItem::Action {
+                id: IDM_TOGGLE_BOUNCY,
+                text: if ru { "Пружинящий отскок (Spring bounce)" } else { "Spring bounce" }.into(),
+                checked: Some(bouncy_enabled),
+                radio: None,
+            });
+        }
     }
-    add_separator(hmenu);
+    items.push(PixelMenuItem::Separator);
 
     // Actions
-    add_menu_item(hmenu, IDM_HIDE, if ru { "Скрыть персонажа" } else { "Hide character" }, MF_STRING);
-    add_menu_item(hmenu, IDM_CLOSE, if ru { "Закрыть персонажа" } else { "Close character" }, MF_STRING);
-    add_separator(hmenu);
+    items.push(PixelMenuItem::Action {
+        id: IDM_HIDE,
+        text: if ru { "Скрыть персонажа" } else { "Hide character" }.into(),
+        checked: None,
+        radio: None,
+    });
+    items.push(PixelMenuItem::Action {
+        id: IDM_CLOSE,
+        text: if ru { "Закрыть персонажа" } else { "Close character" }.into(),
+        checked: None,
+        radio: None,
+    });
+    items.push(PixelMenuItem::Separator);
 
     // App Control
-    add_menu_item(hmenu, IDM_OPEN_SETTINGS, if ru { "⚙️ Панель управления OpenAnima" } else { "⚙️ OpenAnima Control Panel" }, MF_STRING);
+    items.push(PixelMenuItem::Action {
+        id: IDM_OPEN_SETTINGS,
+        text: if ru { "Панель управления OpenAnima" } else { "OpenAnima Control Panel" }.into(),
+        checked: None,
+        radio: None,
+    });
 
-    let _ = SetForegroundWindow(hwnd);
-    let cmd = TrackPopupMenu(
-        hmenu,
-        TPM_RIGHTBUTTON | TPM_RETURNCMD,
-        pt.x,
-        pt.y,
-        0,
-        hwnd,
-        None,
-    );
-    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-    let _ = DestroyMenu(hmenu);
-
-    let choice = cmd.0 as usize;
-    if choice == 0 {
-        return;
+    // Drop topmost Z-order temporarily so our pixel popup menu stays cleanly on top
+    CONTEXT_MENU_OPEN.store(true, Ordering::Release);
+    let _menu_guard = ContextMenuGuard;
+    {
+        let mgr = &*manager;
+        for o in mgr.overlays.values() {
+            if o.visible && o.always_on_top && !o.virtual_only {
+                with_programmatic_update(|| {
+                    let _ = SetWindowPos(
+                        o.hwnd,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+                    );
+                });
+            }
+        }
     }
+
+    let picked = show_pixel_popup_menu(&items, pt.x, pt.y);
+
+    // Restore topmost Z-order (yielding automatically if user focused OpenAnima UI)
+    CONTEXT_MENU_OPEN.store(false, Ordering::Release);
+    (*manager).enforce_topmost();
+
+    let Some(choice) = picked else {
+        return;
+    };
 
     let mgr = &mut *manager;
     match choice {
@@ -1586,6 +2259,110 @@ unsafe fn show_overlay_context_menu(hwnd: HWND, pt: POINT) {
         IDM_ALPHA_85 => { if let Some(o) = mgr.overlays.get_mut(&id) { o.set_alpha(0.85); } }
         IDM_ALPHA_70 => { if let Some(o) = mgr.overlays.get_mut(&id) { o.set_alpha(0.70); } }
         IDM_ALPHA_50 => { if let Some(o) = mgr.overlays.get_mut(&id) { o.set_alpha(0.50); } }
+        IDM_PET_TOGGLE_UNIQUE => {
+            if let Some(o) = mgr.overlays.get_mut(&id) {
+                let cur = o.pet.as_ref().is_some_and(|p| p.unique_enabled);
+                o.set_pet_unique(!cur);
+            }
+        }
+        IDM_PET_TOGGLE_FLEE => {
+            if let Some(o) = mgr.overlays.get_mut(&id) {
+                if let Some(ref mut pet) = o.pet {
+                    pet.pack.manifest.events.flee_cursor = !pet.pack.manifest.events.flee_cursor;
+                }
+            }
+        }
+        IDM_PET_TOGGLE_PERCH => {
+            if let Some(o) = mgr.overlays.get_mut(&id) {
+                let mut dropped = false;
+                if let Some(ref mut pet) = o.pet {
+                    pet.pack.manifest.events.perch_active_window = !pet.pack.manifest.events.perch_active_window;
+                    if !pet.pack.manifest.events.perch_active_window {
+                        dropped = true;
+                    }
+                }
+                if dropped && o.perched_on_window {
+                    o.perched_on_window = false;
+                    o.physics.is_grounded = false;
+                }
+            }
+        }
+        IDM_PET_ACT_JUMP => {
+            if let Some(o) = mgr.overlays.get_mut(&id) {
+                if let Some(ref mut pet) = o.pet {
+                    let vy = -pet.pack.manifest.behavior.jump_impulse.max(400.0);
+                    pet.force_state(crate::pet::PetStateKind::Jump, 0.8, std::time::Instant::now());
+                    o.perched_on_window = false;
+                    o.physics.vy = vy;
+                    o.physics.is_grounded = false;
+                    o.apply_pet_state(crate::pet::PetStateKind::Jump);
+                }
+            }
+        }
+        IDM_PET_ACT_WALK => {
+            if let Some(o) = mgr.overlays.get_mut(&id) {
+                if let Some(ref mut pet) = o.pet {
+                    if pet.force_state(crate::pet::PetStateKind::Walk, 4.0, std::time::Instant::now()).is_some() {
+                        o.apply_pet_state(crate::pet::PetStateKind::Walk);
+                    }
+                }
+            }
+        }
+        IDM_PET_ACT_IDLE => {
+            if let Some(o) = mgr.overlays.get_mut(&id) {
+                if let Some(ref mut pet) = o.pet {
+                    if pet.force_state(crate::pet::PetStateKind::Idle, 4.0, std::time::Instant::now()).is_some() {
+                        o.apply_pet_state(crate::pet::PetStateKind::Idle);
+                    }
+                }
+            }
+        }
+        IDM_PET_ACT_SLEEP => {
+            if let Some(o) = mgr.overlays.get_mut(&id) {
+                if let Some(ref mut pet) = o.pet {
+                    if pet.force_state(crate::pet::PetStateKind::Sleep, 5.0, std::time::Instant::now()).is_some() {
+                        o.apply_pet_state(crate::pet::PetStateKind::Sleep);
+                    }
+                }
+            }
+        }
+        IDM_PET_ACT_FLIP => {
+            if let Some(o) = mgr.overlays.get_mut(&id) {
+                if let Some(ref mut pet) = o.pet {
+                    if pet.force_state(crate::pet::PetStateKind::Flip, 0.6, std::time::Instant::now()).is_some() {
+                        o.apply_pet_state(crate::pet::PetStateKind::Flip);
+                    }
+                }
+            }
+        }
+        IDM_PET_CLICK_JUMP => {
+            if let Some(o) = mgr.overlays.get_mut(&id) {
+                if let Some(ref mut pet) = o.pet {
+                    pet.pack.manifest.events.click_reaction = crate::pet::behavior::ClickReaction::Jump;
+                }
+            }
+        }
+        IDM_PET_CLICK_FLIP => {
+            if let Some(o) = mgr.overlays.get_mut(&id) {
+                if let Some(ref mut pet) = o.pet {
+                    pet.pack.manifest.events.click_reaction = crate::pet::behavior::ClickReaction::Flip;
+                }
+            }
+        }
+        IDM_PET_CLICK_SLEEP => {
+            if let Some(o) = mgr.overlays.get_mut(&id) {
+                if let Some(ref mut pet) = o.pet {
+                    pet.pack.manifest.events.click_reaction = crate::pet::behavior::ClickReaction::SleepToggle;
+                }
+            }
+        }
+        IDM_PET_CLICK_NONE => {
+            if let Some(o) = mgr.overlays.get_mut(&id) {
+                if let Some(ref mut pet) = o.pet {
+                    pet.pack.manifest.events.click_reaction = crate::pet::behavior::ClickReaction::None;
+                }
+            }
+        }
         IDM_TOGGLE_TOPMOST => {
             if let Some(o) = mgr.overlays.get_mut(&id) {
                 let cur = o.always_on_top;
@@ -1625,6 +2402,21 @@ unsafe fn show_overlay_context_menu(hwnd: HWND, pt: POINT) {
         }
         IDM_OPEN_SETTINGS => {
             open_ui_settings_window();
+            for o in mgr.overlays.values() {
+                if o.visible && o.always_on_top && !o.virtual_only {
+                    with_programmatic_update(|| {
+                        let _ = SetWindowPos(
+                            o.hwnd,
+                            HWND_NOTOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW,
+                        );
+                    });
+                }
+            }
         }
         _ => {}
     }
@@ -1672,6 +2464,12 @@ unsafe extern "system" fn overlay_wnd_proc(
                         overlay.physics.exact_y = rect.top as f64;
                         overlay.physics.spring_amp = 0.0;
                         overlay.physics.spring_phase = 0.0;
+                        if let Some(ref mut pet) = overlay.pet {
+                            pet.drag_start_pos = (rect.left, rect.top);
+                            let env = crate::pet::PetEnvInput::default();
+                            let _ = pet.step(0.0, true, false, 0.0, 0.0, false, false, &env);
+                            overlay.apply_pet_state(crate::pet::PetStateKind::Drag);
+                        }
                         overlay.update_timer_speed();
                     }
                 }
@@ -1760,25 +2558,54 @@ unsafe extern "system" fn overlay_wnd_proc(
                             overlay.physics.vy = (overlay.physics.vy * 1.25).clamp(-3200.0, 3200.0);
                         }
 
-                        if !overlay.physics.enabled {
+                        if !overlay.physics.enabled && overlay.pet.is_none() {
                             overlay.physics.is_grounded = true;
                             overlay.physics.vx = 0.0;
                             overlay.physics.vy = 0.0;
                         } else {
-                            let work = get_desktop_workarea_for_hwnd(overlay.hwnd);
-                            let max_y = (work.bottom - overlay.height).max(work.top);
-                            if overlay.y >= max_y && overlay.physics.vy.abs() < 100.0 {
-                                overlay.y = max_y;
-                                overlay.physics.exact_y = max_y as f64;
-                                overlay.physics.is_grounded = true;
-                                overlay.physics.vx = 0.0;
-                                overlay.physics.vy = 0.0;
-                                overlay.move_to(overlay.x, max_y);
+                            let is_short_click = overlay.pet.as_ref().is_some_and(|p| {
+                                (rect.left - p.drag_start_pos.0).abs() <= 4
+                                    && (rect.top - p.drag_start_pos.1).abs() <= 4
+                            });
+                            if is_short_click {
+                                if let Some(ref mut pet) = overlay.pet {
+                                    let (vy_opt, st_opt) = pet.on_click_reaction(std::time::Instant::now());
+                                    if let Some(vy_jump) = vy_opt {
+                                        overlay.perched_on_window = false;
+                                        overlay.physics.vy = vy_jump;
+                                        overlay.physics.vx = 0.0;
+                                        overlay.physics.is_grounded = false;
+                                    }
+                                    if let Some(st) = st_opt {
+                                        overlay.apply_pet_state(st);
+                                    }
+                                }
                             } else {
-                                overlay.physics.is_grounded = false;
+                                let work = get_desktop_workarea_for_hwnd(overlay.hwnd);
+                                let max_y = (work.bottom - overlay.height).max(work.top);
+                                if overlay.y >= max_y && overlay.physics.vy.abs() < 100.0 {
+                                    overlay.y = max_y;
+                                    overlay.physics.exact_y = max_y as f64;
+                                    overlay.physics.is_grounded = true;
+                                    overlay.physics.vx = 0.0;
+                                    overlay.physics.vy = 0.0;
+                                    overlay.move_to(overlay.x, max_y);
+                                } else {
+                                    overlay.physics.is_grounded = false;
+                                }
                             }
                         }
                         overlay.update_timer_speed();
+                        if let Some(ref bc) = (*manager).broadcaster {
+                            bc.broadcast(crate::proto::Event::new(
+                                "overlay.moved",
+                                serde_json::json!({
+                                    "id": id,
+                                    "x": rect.left,
+                                    "y": rect.top,
+                                }),
+                            ));
+                        }
                     }
                 }
             }

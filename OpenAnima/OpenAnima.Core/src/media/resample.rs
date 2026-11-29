@@ -31,28 +31,30 @@ pub fn resample_nearest_into(src: &[u8], src_w: u32, src_h: u32, dst: &mut [u8],
         return;
     }
 
+    if src_w == dst_w_u && src_h == dst_h_u {
+        let needed = dst_w_u * dst_h_u * 4;
+        dst[..needed].copy_from_slice(&src[..needed]);
+        return;
+    }
+
     NEAREST_OFFSETS.with(|cell| {
         let mut x_offsets = cell.borrow_mut();
         x_offsets.clear();
         x_offsets.reserve(dst_w_u);
         for dx in 0..dst_w_u {
-            x_offsets.push((dx * src_w) / dst_w_u);
+            x_offsets.push(((dx * src_w) / dst_w_u) * 4);
         }
 
-        let src_u32: &[u32] = unsafe {
-            std::slice::from_raw_parts(src.as_ptr() as *const u32, src_w * src_h)
-        };
-        let dst_u32: &mut [u32] = unsafe {
-            std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u32, dst_w_u * dst_h_u)
-        };
+        let src_row_bytes = src_w * 4;
+        let dst_row_bytes = dst_w_u * 4;
 
         for dy in 0..dst_h_u {
             let sy = (dy * src_h) / dst_h_u;
-            let src_row = sy * src_w;
-            let dst_row = dy * dst_w_u;
+            let src_row = &src[sy * src_row_bytes..(sy + 1) * src_row_bytes];
+            let dst_row = &mut dst[dy * dst_row_bytes..(dy + 1) * dst_row_bytes];
 
-            for (dx, &sx) in x_offsets.iter().enumerate() {
-                dst_u32[dst_row + dx] = src_u32[src_row + sx];
+            for (dpx, &s_byte) in dst_row.chunks_exact_mut(4).zip(x_offsets.iter()) {
+                dpx.copy_from_slice(&src_row[s_byte..s_byte + 4]);
             }
         }
     });

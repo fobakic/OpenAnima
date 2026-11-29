@@ -1,30 +1,24 @@
-# Legacy decompiles and proprietary game reference files
-_legacy_reference/
-
-# Visual Studio & JetBrains Rider
-.vs/
-*.user
-*.suo
-*.userosscache
-*.sln.docstates
-.idea/
-
-# .NET Build artifacts
-**/bin/
-**/obj/
-*.DotSettings.user
-
-# Rust Cargo build artifacts
+﻿# Rust Cargo build artifacts
 **/target/
 Cargo.lock.bak
 
-# Releases binaries (publish artifacts)
+# Release & packaging artifacts
 releases/
+dist/
 videos/
 
-# OS generated files
+# Runtime user data
+Animations/
+Pets/
+Packages/
+config.json
+
+# IDE & OS
+.vs/
+.vscode/
+.idea/
+*.user
 Thumbs.db
 ehthumbs.db
 Desktop.ini
-$RECYCLE.BIN/
 .DS_Store

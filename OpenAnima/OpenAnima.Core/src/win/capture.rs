@@ -9,8 +9,8 @@ use std::ffi::c_void;
 
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, DIB_RGB_COLORS, HDC, HBITMAP,
-    HGDIOBJ, ROP_CODE, SRCCOPY,
+    SelectObject, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HDC, HBITMAP,
+    HGDIOBJ, SRCCOPY,
 };
 
 /// Reusable screen grabber.
@@ -29,8 +29,12 @@ impl ScreenCapture {
     pub fn new() -> Result<Self, String> {
         unsafe {
             let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return Err("GetDC(None) failed".into());
+            }
             let mem_dc = CreateCompatibleDC(screen_dc);
             if mem_dc.is_invalid() {
+                let _ = ReleaseDC(None, screen_dc);
                 return Err("CreateCompatibleDC failed".into());
             }
             Ok(ScreenCapture {
@@ -68,7 +72,7 @@ impl ScreenCapture {
                 self.screen_dc,
                 x,
                 y,
-                ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0),
+                SRCCOPY,
             );
             if ok.is_err() {
                 return Err(format!("BitBlt failed: {}", windows::core::Error::from_win32()));
@@ -79,12 +83,9 @@ impl ScreenCapture {
 
     fn resize(&mut self, width: i32, height: i32) -> Result<(), String> {
         unsafe {
-            if !self.dib.is_invalid() {
-                let _ = SelectObject(self.mem_dc, self.old_obj);
-                let _ = DeleteObject(self.dib);
-            }
-
-            let row_bytes = (width as usize) * 4;
+            let row_bytes = (width as usize)
+                .checked_mul(4)
+                .ok_or_else(|| "capture width overflow".to_string())?;
             let mut bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -113,9 +114,30 @@ impl ScreenCapture {
             )
             .map_err(|e| format!("CreateDIBSection: {e}"))?;
 
-            let old_obj = SelectObject(self.mem_dc, dib);
+            if dib.is_invalid() || bits.is_null() {
+                if !dib.is_invalid() {
+                    let _ = DeleteObject(dib);
+                }
+                return Err("CreateDIBSection returned null bits".into());
+            }
+
+            let new_old_obj = SelectObject(self.mem_dc, dib);
+            if new_old_obj.is_invalid() {
+                let _ = DeleteObject(dib);
+                return Err("SelectObject failed for capture DIB".into());
+            }
+
+            if !self.dib.is_invalid() {
+                // Restore original stock bitmap before deleting the previous DIB.
+                let _ = SelectObject(self.mem_dc, self.old_obj);
+                let _ = DeleteObject(self.dib);
+                let reselect = SelectObject(self.mem_dc, dib);
+                let _ = reselect;
+            } else {
+                self.old_obj = new_old_obj;
+            }
+
             self.dib = dib;
-            self.old_obj = old_obj;
             self.bits = bits as *mut u8;
             self.width = width;
             self.height = height;

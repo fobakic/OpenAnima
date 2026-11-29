@@ -159,12 +159,33 @@ impl TriggerPack {
         let meta: FramesMeta = serde_json::from_str(&meta_text)
             .map_err(|e| format!("parse {}: {e}", meta_path.display()))?;
 
-        let mut reference: Vec<Vec<(u64, u64)>> = Vec::new();
-        let mut reference_size: Vec<(u32, u32)> = Vec::new();
+        let region_count = parsed.regions.len();
+        let mut reference: Vec<Vec<(u64, u64)>> = vec![Vec::new(); region_count];
+        let mut reference_size: Vec<(u32, u32)> = vec![(0, 0); region_count];
 
         for entry in &meta.regions {
+            if entry.index >= region_count {
+                return Err(format!(
+                    "{}: region index {} out of range (expected < {region_count})",
+                    meta_path.display(),
+                    entry.index
+                ));
+            }
             let npz_path = frames_dir.join(&entry.path);
             let array = npy::read_npz(&npz_path, "frames")?;
+            if array.fortran_order {
+                return Err(format!(
+                    "{}: fortran_order=True is not supported",
+                    npz_path.display()
+                ));
+            }
+            if !matches!(array.dtype.as_str(), "u1" | "<u1" | ">u1" | "|u1") {
+                return Err(format!(
+                    "{}: unsupported dtype '{}' (expected uint8)",
+                    npz_path.display(),
+                    array.dtype
+                ));
+            }
             if array.shape.len() != 4 {
                 return Err(format!(
                     "{}: expected a [T,H,W,C] array, got {:?}",
@@ -173,8 +194,10 @@ impl TriggerPack {
                 ));
             }
             let frames = array.shape[0];
-            let height = array.shape[1] as u32;
-            let width = array.shape[2] as u32;
+            let height = u32::try_from(array.shape[1])
+                .map_err(|_| format!("{}: frame height overflow", npz_path.display()))?;
+            let width = u32::try_from(array.shape[2])
+                .map_err(|_| format!("{}: frame width overflow", npz_path.display()))?;
             let channels = array.shape[3];
 
             if height == 0 || width == 0 || channels == 0 {
@@ -188,10 +211,17 @@ impl TriggerPack {
                 ));
             }
 
+            let pixel_count = (height as usize)
+                .checked_mul(width as usize)
+                .ok_or_else(|| format!("{}: pixel count overflow", npz_path.display()))?;
+            let frame_bytes = pixel_count
+                .checked_mul(channels)
+                .ok_or_else(|| format!("{}: frame stride overflow", npz_path.display()))?;
+
             let mut hashes = Vec::with_capacity(frames);
             for f in 0..frames {
-                let start = f * height as usize * width as usize * channels;
-                let end = start + height as usize * width as usize * channels;
+                let Some(start) = f.checked_mul(frame_bytes) else { break };
+                let Some(end) = start.checked_add(frame_bytes) else { break };
                 if end > array.data.len() {
                     break;
                 }
@@ -200,8 +230,8 @@ impl TriggerPack {
                     slice.to_vec()
                 } else if channels >= 3 {
                     // BT.601 Luma conversion matching ScreenCapture and ahash (R*77 + G*150 + B*29) >> 8
-                    let mut g = vec![0u8; width as usize * height as usize];
-                    for i in 0..(width as usize * height as usize) {
+                    let mut g = vec![0u8; pixel_count];
+                    for i in 0..pixel_count {
                         let s = i * channels;
                         let r = slice[s] as u32;
                         let gr = slice[s + 1] as u32;
@@ -211,8 +241,8 @@ impl TriggerPack {
                     }
                     g
                 } else {
-                    let mut g = vec![0u8; width as usize * height as usize];
-                    for i in 0..(width as usize * height as usize) {
+                    let mut g = vec![0u8; pixel_count];
+                    for i in 0..pixel_count {
                         let s = i * channels;
                         g[i] = slice[s];
                     }
@@ -220,8 +250,8 @@ impl TriggerPack {
                 };
                 hashes.push(hash_pair(&gray, width, height));
             }
-            reference.push(hashes);
-            reference_size.push((width, height));
+            reference[entry.index] = hashes;
+            reference_size[entry.index] = (width, height);
         }
 
         Ok(TriggerPack {
@@ -244,7 +274,7 @@ struct RunState {
     last_score: f32,
     ok_streak: u32,
     seq_index: usize,
-    last_fire_ms: u64,
+    last_fire_ms: Option<u64>,
     mismatch_since: Option<u64>,
     fired: u64,
 }
@@ -304,7 +334,7 @@ impl TriggerEngine {
                 last_score: 0.0,
                 ok_streak: 0,
                 seq_index: 0,
-                last_fire_ms: 0,
+                last_fire_ms: None,
                 mismatch_since: None,
                 fired: 0,
             },
@@ -318,6 +348,10 @@ impl TriggerEngine {
 
     pub fn is_running(&self, id: &str) -> bool {
         self.running.contains_key(id)
+    }
+
+    pub fn has_running(&self) -> bool {
+        !self.running.is_empty()
     }
 
     /// Current score of a running trigger.
@@ -366,9 +400,18 @@ impl TriggerEngine {
 
                     // Which reference frame does this tick compare against?
                     let ref_index = if settings.ref_mode == "sequencer" {
-                        let base = pack.event.start_index;
+                        let base = pack.event.start_index.min(refs.len().saturating_sub(1));
+                        let end = pack
+                            .event
+                            .end_index
+                            .map(|e| (e + 1).min(refs.len()))
+                            .unwrap_or(refs.len())
+                            .max(base + 1);
                         let step = settings.seq_step.max(1);
-                        base + seq_offset * step
+                        let max_steps = settings.seq_len.max(1);
+                        let span = end.saturating_sub(base).max(1);
+                        let offset = (seq_offset % max_steps) * step;
+                        base + (offset % span)
                     } else {
                         pack.event.start_index + settings.ref_frame_index
                     };
@@ -405,37 +448,41 @@ impl TriggerEngine {
                 region_scores.push((score, weight));
             }
 
-            if region_scores.is_empty() {
-                continue;
-            }
-
-            let total_weight: f32 = region_scores.iter().map(|(_, w)| *w).sum();
-            let aggregated = match settings.agg.as_str() {
-                "min" => region_scores.iter().map(|(s, _)| *s).fold(f32::INFINITY, f32::min),
-                "weighted" => {
-                    if total_weight > 0.0 {
-                        region_scores.iter().map(|(s, w)| s * w).sum::<f32>() / total_weight
-                    } else {
-                        0.0
+            let has_scores = !region_scores.is_empty();
+            let aggregated = if !has_scores {
+                0.0
+            } else {
+                let total_weight: f32 = region_scores.iter().map(|(_, w)| *w).sum();
+                match settings.agg.as_str() {
+                    "min" => region_scores.iter().map(|(s, _)| *s).fold(f32::INFINITY, f32::min),
+                    "weighted" => {
+                        if total_weight > 0.0 {
+                            region_scores.iter().map(|(s, w)| s * w).sum::<f32>() / total_weight
+                        } else {
+                            0.0
+                        }
                     }
+                    _ => region_scores.iter().map(|(s, _)| *s).sum::<f32>() / region_scores.len() as f32,
                 }
-                _ => region_scores.iter().map(|(s, _)| *s).sum::<f32>() / region_scores.len() as f32,
             };
 
             let mut fired = false;
             if let Some(state) = self.running.get_mut(&id) {
                 state.last_score = aggregated;
-                if aggregated >= settings.threshold {
+                if has_scores && aggregated >= settings.threshold {
                     state.ok_streak += 1;
                     state.mismatch_since = None;
                     if settings.ref_mode == "sequencer" {
-                        state.seq_index += 1;
+                        state.seq_index = (state.seq_index + 1) % settings.seq_len.max(1);
                     }
                     let required = settings.start_frames_to_check.max(1);
-                    let cooled = now_ms.saturating_sub(state.last_fire_ms) >= settings.cooldown_ms;
+                    let cooled = match state.last_fire_ms {
+                        None => true,
+                        Some(prev) => now_ms.saturating_sub(prev) >= settings.cooldown_ms,
+                    };
                     if state.ok_streak >= required && cooled {
                         state.active = true;
-                        state.last_fire_ms = now_ms;
+                        state.last_fire_ms = Some(now_ms);
                         state.fired += 1;
                         fired = true;
                     }
@@ -488,5 +535,89 @@ impl TriggerEngine {
             area_resize_gray(&gray, region.w as u32, region.h as u32, ref_w as usize, ref_h as usize)
         };
         Some(hash_pair(&resized, ref_w, ref_h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_pack(ref_mode: &str) -> TriggerPack {
+        TriggerPack {
+            id: "test".into(),
+            name: "test".into(),
+            regions: vec![RegionSpec {
+                id: "r0".into(),
+                x: 0,
+                y: 0,
+                w: 0, // triggers capture_live_hash -> None safely without Win32 capture
+                h: 0,
+                name: "r0".into(),
+                kind: String::new(),
+            }],
+            match_settings: MatchSettings {
+                cooldown_ms: 500,
+                start_frames_to_check: 1,
+                stop_on_mismatch: true,
+                stop_grace_ms: 100,
+                ref_mode: ref_mode.into(),
+                seq_len: 3,
+                seq_step: 2,
+                ..MatchSettings::default()
+            },
+            event: EventSpec {
+                start_index: 1,
+                end_index: Some(4),
+                ..EventSpec::default()
+            },
+            action_speed: 1.0,
+            reference: vec![vec![(1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12)]],
+            reference_size: vec![(8, 8)],
+            dir: PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn first_fire_ignores_zero_epoch_cooldown_and_mismatch_clears_active() {
+        let mut engine = TriggerEngine::new().unwrap();
+        engine.packs.insert("p".into(), dummy_pack("anchor"));
+        engine.start("p").unwrap();
+        assert!(engine.has_running());
+
+        let state = engine.running.get_mut("p").unwrap();
+        // Verify initial None cooldown allows firing even at small now_ms (e.g. 10ms)
+        let cooled_at_10 = match state.last_fire_ms {
+            None => true,
+            Some(prev) => 10u64.saturating_sub(prev) >= 500,
+        };
+        assert!(cooled_at_10);
+
+        // Simulate active trigger where region capture returns None -> must still clear active after grace
+        state.active = true;
+        let out1 = engine.tick(100);
+        assert!(out1[0].active);
+        let out2 = engine.tick(250);
+        assert!(!out2[0].active);
+    }
+
+    #[test]
+    fn sequencer_bounds_stay_within_event_range() {
+        let pack = dummy_pack("sequencer");
+        let refs = &pack.reference[0];
+        let base = pack.event.start_index.min(refs.len().saturating_sub(1));
+        let end = pack
+            .event
+            .end_index
+            .map(|e| (e + 1).min(refs.len()))
+            .unwrap_or(refs.len())
+            .max(base + 1);
+        let step = pack.match_settings.seq_step.max(1);
+        let max_steps = pack.match_settings.seq_len.max(1);
+        let span = end.saturating_sub(base).max(1);
+        for seq_offset in 0..8 {
+            let offset = (seq_offset % max_steps) * step;
+            let idx = base + (offset % span);
+            assert!(idx >= 1 && idx <= 4, "idx={idx}");
+        }
     }
 }

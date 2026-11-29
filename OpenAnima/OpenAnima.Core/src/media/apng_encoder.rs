@@ -8,8 +8,7 @@
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
-use super::chroma::{apply_to_frame, ChromaKeyConfig};
-use super::decode::Frame;
+use super::chroma::{apply_chroma_key_inplace, ChromaKeyConfig};
 use super::resample::resample_bilinear_into;
 use super::wmf::WmfVideoDecoder;
 
@@ -26,6 +25,7 @@ pub struct ConversionOptions {
     pub target_fps: u32,          // e.g. 15, 20, 24, 30 (default 20)
     pub max_dimension: u32,       // e.g. 384, 512 (0 = keep original)
     pub chroma_key: ChromaKeyConfig,
+    pub auto_chroma_color: bool,
     #[allow(dead_code)]
     pub quality_level: u8,        // Compression level 1..9 (default 6)
 }
@@ -36,9 +36,45 @@ impl Default for ConversionOptions {
             target_fps: 20,
             max_dimension: 384,
             chroma_key: ChromaKeyConfig::default(),
+            auto_chroma_color: false,
             quality_level: 6,
         }
     }
+}
+
+fn detect_corner_bg_rgb(bgra: &[u8], w: u32, h: u32) -> [u8; 3] {
+    if w == 0 || h == 0 || bgra.len() < (w as usize) * (h as usize) * 4 {
+        return [255, 255, 255];
+    }
+    let w_usize = w as usize;
+    let max_x = w_usize - 1;
+    let max_y = (h as usize) - 1;
+    let ix = (w_usize / 25).min(max_x / 2);
+    let iy = ((h as usize) / 25).min(max_y / 2);
+    let pts = [
+        (0, 0),
+        (max_x, 0),
+        (0, max_y),
+        (max_x, max_y),
+        (ix, iy),
+        (max_x.saturating_sub(ix), iy),
+        (ix, max_y.saturating_sub(iy)),
+        (max_x.saturating_sub(ix), max_y.saturating_sub(iy)),
+    ];
+    let mut rs = Vec::with_capacity(pts.len());
+    let mut gs = Vec::with_capacity(pts.len());
+    let mut bs = Vec::with_capacity(pts.len());
+    for (x, y) in pts {
+        let off = (y * w_usize + x) * 4;
+        bs.push(bgra[off]);
+        gs.push(bgra[off + 1]);
+        rs.push(bgra[off + 2]);
+    }
+    rs.sort_unstable();
+    gs.sort_unstable();
+    bs.sort_unstable();
+    let mid = rs.len() / 2;
+    [rs[mid], gs[mid], bs[mid]]
 }
 
 pub struct ConversionProgress {
@@ -63,7 +99,10 @@ pub fn clean_dirty_alpha(rgba: &mut [u8]) {
 /// Calculates the minimal axis-aligned bounding box of differing pixels between two frames.
 /// Returns None if frames are identical.
 pub fn calculate_diff_box(prev: &[u8], curr: &[u8], width: u32, height: u32) -> Option<Rect> {
-    if prev.len() != curr.len() || prev.len() != (width * height * 4) as usize {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))?;
+    if prev.len() != curr.len() || prev.len() != expected {
         return Some(Rect { x: 0, y: 0, width, height });
     }
 
@@ -72,24 +111,33 @@ pub fn calculate_diff_box(prev: &[u8], curr: &[u8], width: u32, height: u32) -> 
     let mut max_x = 0;
     let mut max_y = 0;
     let mut changed = false;
+    let row_bytes = (width as usize) * 4;
 
     for y in 0..height {
-        let row_offset = (y * width * 4) as usize;
-        let prev_row = &prev[row_offset..row_offset + (width * 4) as usize];
-        let curr_row = &curr[row_offset..row_offset + (width * 4) as usize];
+        let row_offset = (y as usize) * row_bytes;
+        let prev_row = &prev[row_offset..row_offset + row_bytes];
+        let curr_row = &curr[row_offset..row_offset + row_bytes];
 
         if prev_row == curr_row {
             continue;
         }
 
-        for x in 0..width {
-            let px_offset = (x * 4) as usize;
-            if prev_row[px_offset..px_offset + 4] != curr_row[px_offset..px_offset + 4] {
-                changed = true;
-                if x < min_x { min_x = x; }
-                if x > max_x { max_x = x; }
-                if y < min_y { min_y = y; }
-                if y > max_y { max_y = y; }
+        changed = true;
+        if y < min_y { min_y = y; }
+        if y > max_y { max_y = y; }
+
+        for x in 0..min_x {
+            let px = (x as usize) * 4;
+            if prev_row[px..px + 4] != curr_row[px..px + 4] {
+                min_x = x;
+                break;
+            }
+        }
+        for x in (max_x..width).rev() {
+            let px = (x as usize) * 4;
+            if prev_row[px..px + 4] != curr_row[px..px + 4] {
+                max_x = x;
+                break;
             }
         }
     }
@@ -106,29 +154,62 @@ pub fn calculate_diff_box(prev: &[u8], curr: &[u8], width: u32, height: u32) -> 
     }
 }
 
-/// Extracts a rectangular subframe from full-sized RGBA pixel data.
-pub fn extract_subframe(rgba: &[u8], full_width: u32, rect: &Rect) -> Vec<u8> {
-    let mut sub = Vec::with_capacity((rect.width * rect.height * 4) as usize);
-    let row_bytes = (rect.width * 4) as usize;
+/// Extracts a rectangular subframe from full-sized RGBA pixel data into a reusable buffer.
+pub fn extract_subframe_into(rgba: &[u8], full_width: u32, rect: &Rect, sub: &mut Vec<u8>) {
+    sub.clear();
+    let needed = (rect.width as usize) * (rect.height as usize) * 4;
+    if sub.capacity() < needed {
+        sub.reserve(needed - sub.capacity());
+    }
+    let row_bytes = (rect.width as usize) * 4;
+    let full_stride = (full_width as usize) * 4;
 
     for y in 0..rect.height {
-        let src_y = rect.y + y;
-        let src_offset = ((src_y * full_width + rect.x) * 4) as usize;
+        let src_y = (rect.y + y) as usize;
+        let src_offset = src_y * full_stride + (rect.x as usize) * 4;
         sub.extend_from_slice(&rgba[src_offset..src_offset + row_bytes]);
     }
+}
 
+/// Extracts a rectangular subframe from full-sized RGBA pixel data.
+pub fn extract_subframe(rgba: &[u8], full_width: u32, rect: &Rect) -> Vec<u8> {
+    let mut sub = Vec::new();
+    extract_subframe_into(rgba, full_width, rect, &mut sub);
     sub
 }
 
-/// Converts a 32-bit BGRA buffer to standard RGBA in place or into a new buffer.
-pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
-    let mut rgba = vec![0u8; bgra.len()];
-    for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-        dst[0] = src[2]; // R
-        dst[1] = src[1]; // G
-        dst[2] = src[0]; // B
-        dst[3] = src[3]; // A
+/// Converts a 32-bit BGRA buffer to standard straight RGBA in place.
+/// When `unpremultiply` is true, divides RGB by alpha for semi-transparent pixels
+/// so APNG encodes valid straight-alpha edges without dark premultiplication halos.
+pub fn bgra_to_rgba_inplace(buf: &mut [u8], unpremultiply: bool) {
+    for px in buf.chunks_exact_mut(4) {
+        let b = px[0];
+        let g = px[1];
+        let r = px[2];
+        let a = px[3];
+        if !unpremultiply || a == 255 {
+            px[0] = r;
+            px[1] = g;
+            px[2] = b;
+        } else if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else {
+            let a_u32 = a as u32;
+            let half = a_u32 / 2;
+            px[0] = (((r as u32) * 255 + half) / a_u32).min(255) as u8;
+            px[1] = (((g as u32) * 255 + half) / a_u32).min(255) as u8;
+            px[2] = (((b as u32) * 255 + half) / a_u32).min(255) as u8;
+        }
     }
+}
+
+/// Converts a 32-bit BGRA buffer to standard RGBA in place or into a new buffer.
+#[allow(dead_code)]
+pub fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
+    let mut rgba = bgra.to_vec();
+    bgra_to_rgba_inplace(&mut rgba, false);
     rgba
 }
 
@@ -222,6 +303,19 @@ pub fn encode_apng(
     Ok(())
 }
 
+struct OutputCleanupGuard<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl<'a> Drop for OutputCleanupGuard<'a> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
 /// Converts an MP4 file to an optimized APNG using WMF decoder and APNG pipeline (streaming mode).
 pub fn convert_mp4_to_apng<F>(
     in_path: &Path,
@@ -255,31 +349,45 @@ where
 
     let target_fps = options.target_fps.clamp(5, 60);
     let frame_interval_secs = 1.0 / (target_fps as f64);
+    let default_delay_ms = (frame_interval_secs * 1000.0).round().clamp(10.0, 5000.0) as u16;
     let total_est_frames = if meta.duration_secs > 0.0 {
         (meta.duration_secs * target_fps as f64).round() as usize
     } else {
         0
     };
 
+    let mut cleanup_guard = OutputCleanupGuard { path: out_path, armed: true };
     let file = File::create(out_path)
         .map_err(|e| format!("Failed to create output file: {:?}", e))?;
-    let mut w = BufWriter::new(file);
 
-    let mut encoder = png::Encoder::new(&mut w, target_w, target_h);
+    let mut encoder = png::Encoder::new(BufWriter::new(file), target_w, target_h);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
-    let initial_hint = (total_est_frames.max(1) as u32).min(500_000);
-    encoder.set_animated(initial_hint, 0)
+    encoder.set_compression(match options.quality_level {
+        0..=3 => png::Compression::Fast,
+        4..=7 => png::Compression::Default,
+        _ => png::Compression::Best,
+    });
+    // Use generous upper bound so png::Writer never fails with NotAnimated if duration estimation undercounts;
+    // acTL.num_frames is patched to the exact written_count after finish().
+    encoder.set_animated(500_000, 0)
         .map_err(|e| format!("set_animated failed: {:?}", e))?;
 
-    let mut writer = encoder.write_header()
-        .map_err(|e| format!("write_header failed: {:?}", e))?;
+    let mut writer = Some(
+        encoder.write_header()
+            .map_err(|e| format!("write_header failed: {:?}", e))?,
+    );
 
     let mut written_count = 0u32;
-    let mut prev_frame: Option<Vec<u8>> = None;
-    let mut pending_frame: Option<(Vec<u8>, u16)> = None;
+    let mut prev_frame: Vec<u8> = Vec::new();
+    let mut sub_scratch: Vec<u8> = Vec::new();
+    let mut read_buf: Vec<u8> = Vec::new();
+    let target_bytes = (target_w as usize)
+        .checked_mul(target_h as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or_else(|| "Target APNG dimensions overflow".to_string())?;
 
-    let write_frame_to_apng = |frame_rgba: &[u8], delay_ms: u16, writer: &mut png::Writer<&mut BufWriter<File>>, prev: &mut Option<Vec<u8>>, count: &mut u32| -> Result<(), String> {
+    let write_frame_to_apng = |frame_rgba: &[u8], delay_ms: u16, writer: &mut png::Writer<BufWriter<File>>, prev: &mut Vec<u8>, sub: &mut Vec<u8>, count: &mut u32| -> Result<(), String> {
         let delay_ms = delay_ms.max(10);
         let num = delay_ms;
         let den = 1000;
@@ -300,11 +408,10 @@ where
             writer.write_image_data(frame_rgba)
                 .map_err(|e| format!("write_image_data failed: {:?}", e))?;
         } else {
-            let prev_ref = prev.as_ref().unwrap();
-            let rect = calculate_diff_box(prev_ref, frame_rgba, target_w, target_h)
+            let rect = calculate_diff_box(prev, frame_rgba, target_w, target_h)
                 .unwrap_or(Rect { x: 0, y: 0, width: 1, height: 1 });
 
-            let sub_data = extract_subframe(frame_rgba, target_w, &rect);
+            extract_subframe_into(frame_rgba, target_w, &rect, sub);
 
             writer.reset_frame_position()
                 .map_err(|e| format!("reset_frame_position failed: {:?}", e))?;
@@ -318,81 +425,106 @@ where
                 .map_err(|e| format!("set_blend_op failed: {:?}", e))?;
             writer.set_dispose_op(png::DisposeOp::None)
                 .map_err(|e| format!("set_dispose_op failed: {:?}", e))?;
-            writer.write_image_data(&sub_data)
+            writer.write_image_data(sub)
                 .map_err(|e| format!("write_image_data failed: {:?}", e))?;
         }
 
-        *prev = Some(frame_rgba.to_vec());
+        prev.resize(frame_rgba.len(), 0);
+        prev.copy_from_slice(frame_rgba);
         *count += 1;
         Ok(())
     };
 
     let mut next_timestamp_target = 0.0f64;
     let mut decoded_count = 0usize;
+    let mut pending_frame: Option<(Vec<u8>, f64, u16)> = None;
+    let mut free_buf: Vec<u8> = Vec::new();
+    let mut effective_chroma = options.chroma_key.clone();
+    let mut chroma_color_resolved = !options.auto_chroma_color;
 
-    while let Some(decoded) = decoder.read_next_frame()? {
+    loop {
         if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            drop(writer);
-            drop(w);
-            let _ = std::fs::remove_file(out_path);
+            drop(writer.take());
             return Err("Conversion cancelled by user".to_string());
         }
 
-        if decoded.timestamp_secs + 0.005 < next_timestamp_target {
-            continue;
+        let Some(ts) = decoder.read_next_frame_into(&mut read_buf, Some(next_timestamp_target))? else {
+            break;
+        };
+
+        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(writer.take());
+            return Err("Conversion cancelled by user".to_string());
         }
 
-        next_timestamp_target = decoded.timestamp_secs + frame_interval_secs;
+        while next_timestamp_target <= ts + 0.002 {
+            next_timestamp_target += frame_interval_secs;
+        }
         decoded_count += 1;
 
-        // Step 1: Ensure Alpha is 255 for opaque video
-        let mut bgra = decoded.data;
-        for px in bgra.chunks_exact_mut(4) {
+        // Step 1: Ensure Alpha is 255 for opaque RGB32 WMF video
+        for px in read_buf.chunks_exact_mut(4) {
             px[3] = 255;
         }
 
-        // Step 2: Spatial downscaling if required
-        let (processed_bgra, cur_w, cur_h) = if target_w != meta.width || target_h != meta.height {
-            let mut scaled = vec![0u8; (target_w * target_h * 4) as usize];
-            resample_bilinear_into(&bgra, meta.width, meta.height, &mut scaled, target_w, target_h);
-            (scaled, target_w, target_h)
-        } else {
-            (bgra, meta.width, meta.height)
-        };
+        let cur_w = decoder.metadata.width;
+        let cur_h = decoder.metadata.height;
 
-        // Step 3: Chroma Key (if enabled)
-        let keyed_bgra = if options.chroma_key.enabled {
-            let frame = Frame {
-                width: cur_w,
-                height: cur_h,
-                delay_ms: (frame_interval_secs * 1000.0).round() as u32,
-                bgra: processed_bgra,
-            };
-            let keyed = apply_to_frame(&frame, &options.chroma_key);
-            keyed.bgra
-        } else {
-            processed_bgra
-        };
-
-        // Step 4: Convert to RGBA and perform dirty-alpha cleanup
-        let mut rgba = bgra_to_rgba(&keyed_bgra);
-        if options.chroma_key.enabled {
-            clean_dirty_alpha(&mut rgba);
+        // Step 2: Apply Chroma Key BEFORE spatial downscaling so bilinear filtering averages
+        // clean premultiplied alpha edges rather than smearing solid background color onto sprites.
+        if effective_chroma.enabled {
+            if !chroma_color_resolved {
+                effective_chroma.color_rgb = detect_corner_bg_rgb(&read_buf, cur_w, cur_h);
+                chroma_color_resolved = true;
+            }
+            apply_chroma_key_inplace(
+                &mut read_buf,
+                cur_w as usize,
+                cur_h as usize,
+                &effective_chroma,
+            );
         }
 
-        // Step 5: Frame coalescing & streaming write
-        let delay_ms = (frame_interval_secs * 1000.0).round() as u16;
-        if let Some((ref mut p_rgba, ref mut p_delay)) = pending_frame {
-            if *p_rgba == rgba {
-                *p_delay = p_delay.saturating_add(delay_ms);
+        // Step 3: Spatial downscaling (reusing buffer)
+        let mut work_buf = std::mem::take(&mut free_buf);
+        if target_w != cur_w || target_h != cur_h {
+            work_buf.resize(target_bytes, 0);
+            resample_bilinear_into(&read_buf, cur_w, cur_h, &mut work_buf, target_w, target_h);
+        } else {
+            work_buf.resize(read_buf.len(), 0);
+            work_buf.copy_from_slice(&read_buf);
+        }
+
+        // Step 4: In-place BGRA -> straight RGBA (un-premultiplying chroma edges) & dirty-alpha cleanup
+        bgra_to_rgba_inplace(&mut work_buf, effective_chroma.enabled);
+        if effective_chroma.enabled {
+            clean_dirty_alpha(&mut work_buf);
+        }
+
+        // Step 5: Accurate delay measurement + frame coalescing & streaming write
+        if let Some((ref mut p_rgba, ref mut p_ts, ref mut p_delay)) = pending_frame {
+            let actual_step_ms = ((ts - *p_ts) * 1000.0).round().clamp(10.0, 5000.0) as u16;
+            if *p_rgba == work_buf {
+                *p_delay = p_delay.saturating_add(actual_step_ms);
+                *p_ts = ts;
+                free_buf = work_buf;
             } else {
-                let to_write_rgba = std::mem::replace(p_rgba, rgba);
-                let to_write_delay = *p_delay;
-                *p_delay = delay_ms;
-                write_frame_to_apng(&to_write_rgba, to_write_delay, &mut writer, &mut prev_frame, &mut written_count)?;
+                let to_write_delay = (*p_delay).max(actual_step_ms);
+                let to_write_rgba = std::mem::replace(p_rgba, work_buf);
+                *p_ts = ts;
+                *p_delay = default_delay_ms;
+                write_frame_to_apng(
+                    &to_write_rgba,
+                    to_write_delay,
+                    writer.as_mut().unwrap(),
+                    &mut prev_frame,
+                    &mut sub_scratch,
+                    &mut written_count,
+                )?;
+                free_buf = to_write_rgba;
             }
         } else {
-            pending_frame = Some((rgba, delay_ms));
+            pending_frame = Some((work_buf, ts, default_delay_ms));
         }
 
         let percent = if total_est_frames > 0 {
@@ -408,23 +540,39 @@ where
         });
     }
 
+    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+        drop(writer.take());
+        return Err("Conversion cancelled by user".to_string());
+    }
+
     // Flush final pending frame
-    if let Some((p_rgba, p_delay)) = pending_frame.take() {
-        write_frame_to_apng(&p_rgba, p_delay, &mut writer, &mut prev_frame, &mut written_count)?;
+    if let Some((p_rgba, _, p_delay)) = pending_frame.take() {
+        write_frame_to_apng(
+            &p_rgba,
+            p_delay,
+            writer.as_mut().unwrap(),
+            &mut prev_frame,
+            &mut sub_scratch,
+            &mut written_count,
+        )?;
     }
 
     if written_count == 0 {
-        drop(writer);
-        drop(w);
-        let _ = std::fs::remove_file(out_path);
+        drop(writer.take());
         return Err("No valid frames decoded from video".to_string());
     }
 
-    writer.finish().map_err(|e| format!("writer finish failed: {:?}", e))?;
-    drop(w);
+    writer
+        .take()
+        .unwrap()
+        .finish()
+        .map_err(|e| format!("writer finish failed: {:?}", e))?;
 
-    // Step 6: Patch acTL chunk with exact written_count
-    let _ = patch_actl_num_frames(out_path, written_count);
+    // Step 6: Patch acTL chunk with exact written_count across full chunk stream
+    patch_actl_num_frames(out_path, written_count)
+        .map_err(|e| format!("Failed to finalize APNG acTL header: {e}"))?;
+
+    cleanup_guard.armed = false;
 
     progress_cb(ConversionProgress {
         current_frame: decoded_count,
@@ -440,22 +588,45 @@ pub fn patch_actl_num_frames(file_path: &Path, actual_count: u32) -> std::io::Re
     use std::io::{Read, Seek, SeekFrom, Write};
 
     let mut file = OpenOptions::new().read(true).write(true).open(file_path)?;
-    let mut header = [0u8; 128];
-    let n = file.read(&mut header)?;
-    if let Some(pos) = header[..n].windows(4).position(|w| w == b"acTL") {
-        let num_frames_offset = pos + 4;
-        let crc_offset = pos + 12;
-
-        if crc_offset + 4 <= n {
-            header[num_frames_offset..num_frames_offset + 4].copy_from_slice(&actual_count.to_be_bytes());
-            let crc = crc32(&header[pos..pos + 12]);
-            header[crc_offset..crc_offset + 4].copy_from_slice(&crc.to_be_bytes());
-
-            file.seek(SeekFrom::Start(pos as u64))?;
-            file.write_all(&header[pos..crc_offset + 4])?;
-        }
+    let mut sig = [0u8; 8];
+    file.read_exact(&mut sig)?;
+    if &sig != b"\x89PNG\r\n\x1a\n" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a PNG file",
+        ));
     }
-    Ok(())
+
+    let mut chunk_hdr = [0u8; 8];
+    while file.read_exact(&mut chunk_hdr).is_ok() {
+        let len = u32::from_be_bytes([chunk_hdr[0], chunk_hdr[1], chunk_hdr[2], chunk_hdr[3]]);
+        let chunk_type = [chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]];
+
+        if &chunk_type == b"acTL" && len == 8 {
+            let data_pos = file.stream_position()?;
+            let mut payload = [0u8; 12]; // b"acTL" + 4-byte num_frames + 4-byte num_plays
+            payload[0..4].copy_from_slice(b"acTL");
+            file.read_exact(&mut payload[4..12])?;
+            payload[4..8].copy_from_slice(&actual_count.to_be_bytes());
+            let crc = crc32(&payload);
+
+            file.seek(SeekFrom::Start(data_pos))?;
+            file.write_all(&payload[4..12])?;
+            file.write_all(&crc.to_be_bytes())?;
+            return Ok(());
+        }
+
+        if &chunk_type == b"IDAT" || &chunk_type == b"IEND" {
+            break;
+        }
+
+        file.seek(SeekFrom::Current((len as i64) + 4))?;
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "acTL chunk not found",
+    ))
 }
 
 pub fn crc32(data: &[u8]) -> u32 {

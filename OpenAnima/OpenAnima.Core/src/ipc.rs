@@ -42,13 +42,51 @@ pub enum Command {
 #[derive(Clone)]
 pub struct Broadcaster {
     clients: Arc<Mutex<Vec<ClientHandle>>>,
+    engine_events: Arc<Mutex<Option<crossbeam_channel::Sender<crate::ui::channel::EngineEvent>>>>,
 }
 
 impl Broadcaster {
     pub fn broadcast(&self, event: Event) {
-        let clients = self.clients.lock().unwrap();
-        for client in clients.iter() {
-            let _ = client.events.send(event.clone());
+        if let Ok(clients) = self.clients.lock() {
+            for client in clients.iter() {
+                let _ = client.events.send(event.clone());
+            }
+        }
+        if let Ok(engine_tx) = self.engine_events.lock() {
+            if let Some(ref tx) = *engine_tx {
+                let mut sent = false;
+                match event.event.as_str() {
+                    "overlay.destroyed" => {
+                        let id = event.data.get("overlay_id").or_else(|| event.data.get("id")).and_then(|v| v.as_u64());
+                        if let Some(overlay_id) = id {
+                            sent = tx.send(crate::ui::channel::EngineEvent::OverlayDestroyed { overlay_id }).is_ok();
+                        }
+                    }
+                    "overlay.moved" => {
+                        let id = event.data.get("overlay_id").or_else(|| event.data.get("id")).and_then(|v| v.as_u64());
+                        let x = event.data.get("x").and_then(|v| v.as_i64()).map(|v| v as i32);
+                        let y = event.data.get("y").and_then(|v| v.as_i64()).map(|v| v as i32);
+                        if let (Some(overlay_id), Some(x), Some(y)) = (id, x, y) {
+                            sent = tx.send(crate::ui::channel::EngineEvent::OverlayMoved { overlay_id, x, y }).is_ok();
+                        }
+                    }
+                    "trigger.fired" => {
+                        let id = event.data.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                        let score = event.data.get("score").and_then(|v| v.as_f64()).map(|v| v as f32).unwrap_or(0.0);
+                        sent = tx.send(crate::ui::channel::EngineEvent::TriggerFired { id, score }).is_ok();
+                    }
+                    _ => {}
+                }
+                if sent {
+                    crate::ui::wake_ui();
+                }
+            }
+        }
+    }
+
+    pub fn set_engine_events(&self, tx: crossbeam_channel::Sender<crate::ui::channel::EngineEvent>) {
+        if let Ok(mut lock) = self.engine_events.lock() {
+            *lock = Some(tx);
         }
     }
 }
@@ -62,6 +100,8 @@ pub struct IpcServer {
     pub command_tx: Sender<Command>,
     /// Connected clients, used for broadcast.
     clients: Arc<Mutex<Vec<ClientHandle>>>,
+    /// UI channel bridge for engine events.
+    engine_events: Arc<Mutex<Option<crossbeam_channel::Sender<crate::ui::channel::EngineEvent>>>>,
     /// Stop flag for the accept loop.
     #[allow(dead_code)]
     stop: Arc<Mutex<bool>>,
@@ -79,6 +119,7 @@ impl IpcServer {
     pub fn start() -> std::io::Result<Arc<IpcServer>> {
         let (command_tx, commands) = channel();
         let clients: Arc<Mutex<Vec<ClientHandle>>> = Arc::new(Mutex::new(Vec::new()));
+        let engine_events = Arc::new(Mutex::new(None));
         let stop = Arc::new(Mutex::new(false));
         let wakeup = unsafe { CreateEventW(None, true, false, None)? }.0 as usize;
 
@@ -86,6 +127,7 @@ impl IpcServer {
             commands,
             command_tx: command_tx.clone(),
             clients: clients.clone(),
+            engine_events,
             stop: stop.clone(),
             wakeup,
         });
@@ -134,6 +176,7 @@ impl IpcServer {
     pub fn broadcaster(&self) -> Broadcaster {
         Broadcaster {
             clients: self.clients.clone(),
+            engine_events: self.engine_events.clone(),
         }
     }
 
@@ -141,6 +184,20 @@ impl IpcServer {
     #[allow(dead_code)]
     pub fn client_count(&self) -> usize {
         self.clients.lock().unwrap().len()
+    }
+}
+
+impl Drop for IpcServer {
+    fn drop(&mut self) {
+        if let Ok(mut stop_lock) = self.stop.lock() {
+            *stop_lock = true;
+        }
+        if self.wakeup != 0 {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.wakeup_handle());
+            }
+            self.wakeup = 0;
+        }
     }
 }
 
@@ -520,6 +577,16 @@ pub fn connect_client(timeout_ms: u32) -> Option<Client> {
 pub struct Client {
     reader: PipeReader,
     writer: PipeWriter,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if !self.reader.handle.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.reader.handle);
+            }
+        }
+    }
 }
 
 impl Client {

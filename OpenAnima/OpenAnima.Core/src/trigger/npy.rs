@@ -14,6 +14,7 @@ pub struct NpyArray {
     pub data: Vec<u8>,
     pub shape: Vec<usize>,
     pub dtype: String,
+    pub fortran_order: bool,
 }
 
 #[allow(dead_code)]
@@ -75,10 +76,31 @@ pub fn parse_npy(raw: &[u8]) -> Result<NpyArray, String> {
         .map_err(|e| format!("header is not utf-8: {e}"))?;
 
     let dtype = extract_quoted(header, "descr").unwrap_or_default();
+    let fortran_order = extract_bool(header, "fortran_order").unwrap_or(false);
     let shape = extract_shape(header);
 
     let data = raw[header_end..].to_vec();
-    Ok(NpyArray { data, shape, dtype })
+    Ok(NpyArray {
+        data,
+        shape,
+        dtype,
+        fortran_order,
+    })
+}
+
+/// Pulls a boolean literal (`True` / `False`) out of the `.npy` header dict.
+fn extract_bool(header: &str, key: &str) -> Option<bool> {
+    let pos = header.find(key)?;
+    let after_key = &header[pos + key.len()..];
+    let colon_pos = after_key.find(':')?;
+    let after_colon = after_key[colon_pos + 1..].trim_start();
+    if after_colon.starts_with("True") {
+        Some(true)
+    } else if after_colon.starts_with("False") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 /// Pulls a quoted string value out of the `.npy` header dict.

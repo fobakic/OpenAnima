@@ -31,32 +31,40 @@ impl Default for ChromaKeyConfig {
     }
 }
 
-/// Computes normalized Euclidean color distance in RGB space (0.0 .. 1.0).
-#[inline(always)]
-fn color_dist(b: u8, g: u8, r: u8, a: u8, tr: u8, tg: u8, tb: u8) -> f32 {
-    if a == 0 {
-        return 0.0; // Already transparent counts as background match
-    }
-    // Un-premultiply if semi-transparent
-    let (ur, ug, ub) = if a < 255 {
-        let inv_a = 255.0 / (a as f32);
-        (
-            ((r as f32) * inv_a).min(255.0),
-            ((g as f32) * inv_a).min(255.0),
-            ((b as f32) * inv_a).min(255.0),
-        )
-    } else {
-        (r as f32, g as f32, b as f32)
-    };
+const MAX_RGB_DIST: f32 = 441.67295;
 
-    let dr = ur - (tr as f32);
-    let dg = ug - (tg as f32);
-    let db = ub - (tb as f32);
-    // sqrt(3 * 255^2) ~= 441.67295
-    (dr * dr + dg * dg + db * db).sqrt() / 441.67295
+/// Lookup table `255.0 / a` for semi-transparent premultiplied alpha un-premultiplication.
+static INV_ALPHA_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut a = 1usize;
+    while a < 256 {
+        lut[a] = 255.0 / (a as f32);
+        a += 1;
+    }
+    lut
+};
+
+/// Computes squared Euclidean color distance in un-premultiplied 0..255 RGB space.
+#[inline(always)]
+fn color_dist_sq(b: u8, g: u8, r: u8, a: u8, tr: i32, tg: i32, tb: i32) -> f32 {
+    if a == 0 {
+        return 0.0;
+    }
+    if a == 255 {
+        let dr = (r as i32) - tr;
+        let dg = (g as i32) - tg;
+        let db = (b as i32) - tb;
+        return (dr * dr + dg * dg + db * db) as f32;
+    }
+    let inv_a = INV_ALPHA_LUT[a as usize];
+    let dr = ((r as f32) * inv_a).min(255.0) - (tr as f32);
+    let dg = ((g as f32) * inv_a).min(255.0) - (tg as f32);
+    let db = ((b as f32) * inv_a).min(255.0) - (tb as f32);
+    dr * dr + dg * dg + db * db
 }
 
 /// Applies Chroma Key to all frames in the FrameSet, returning a new FrameSet.
+#[allow(dead_code)]
 pub fn apply_chroma_key(raw: &FrameSet, cfg: &ChromaKeyConfig) -> FrameSet {
     if !cfg.enabled {
         return raw.clone();
@@ -77,173 +85,156 @@ pub fn apply_chroma_key(raw: &FrameSet, cfg: &ChromaKeyConfig) -> FrameSet {
 }
 
 pub fn apply_to_frame(frame: &Frame, cfg: &ChromaKeyConfig) -> Frame {
-    let w = frame.width as usize;
-    let h = frame.height as usize;
-    if w == 0 || h == 0 || frame.bgra.len() < w * h * 4 {
-        return frame.clone();
+    let mut out = frame.clone();
+    apply_chroma_key_inplace(&mut out.bgra, frame.width as usize, frame.height as usize, cfg);
+    out
+}
+
+/// Applies Chroma Key directly in-place into an existing BGRA buffer (e.g. GDI DIB section bits or frame buffer).
+/// Reuses scratch memory to achieve zero heap allocations per frame during playback.
+pub fn apply_chroma_key_inplace(
+    bgra: &mut [u8],
+    w: usize,
+    h: usize,
+    cfg: &ChromaKeyConfig,
+) {
+    let Some(expected_len) = w.checked_mul(h).and_then(|p| p.checked_mul(4)) else {
+        return;
+    };
+    if !cfg.enabled || w == 0 || h == 0 || bgra.len() < expected_len {
+        return;
     }
 
     let total = w * h;
-    let mut out_bgra = frame.bgra.clone();
-
-    let tr = cfg.color_rgb[0];
-    let tg = cfg.color_rgb[1];
-    let tb = cfg.color_rgb[2];
-    let tol = cfg.tolerance.clamp(0.001, 1.0);
-    let feather = cfg.feather.max(0.001);
+    let tr = cfg.color_rgb[0] as i32;
+    let tg = cfg.color_rgb[1] as i32;
+    let tb = cfg.color_rgb[2] as i32;
+    let tol = if cfg.tolerance.is_nan() { 0.15 } else { cfg.tolerance.clamp(0.001, 1.0) };
+    let feather = if cfg.feather.is_nan() { 0.04 } else { cfg.feather.max(0.001) };
+    let tol_px = tol * MAX_RGB_DIST;
+    let tol_sq = tol_px * tol_px;
+    let outer_px = (tol + feather) * MAX_RGB_DIST;
+    let outer_sq = outer_px * outer_px;
 
     if !cfg.contiguous {
-        // Global mode: remove all matching pixels across the whole image
-        for i in 0..total {
-            let offset = i * 4;
-            let a = out_bgra[offset + 3];
+        // Global mode: remove all matching pixels across the whole image (no sqrt unless in feather band)
+        for px in bgra[..expected_len].chunks_exact_mut(4) {
+            let a = px[3];
             if a == 0 {
                 continue;
             }
-            let b = out_bgra[offset];
-            let g = out_bgra[offset + 1];
-            let r = out_bgra[offset + 2];
-
-            let d = color_dist(b, g, r, a, tr, tg, tb);
-            if d <= tol {
-                out_bgra[offset] = 0;
-                out_bgra[offset + 1] = 0;
-                out_bgra[offset + 2] = 0;
-                out_bgra[offset + 3] = 0;
-            } else if d < tol + feather {
+            let d_sq = color_dist_sq(px[0], px[1], px[2], a, tr, tg, tb);
+            if d_sq <= tol_sq {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                px[3] = 0;
+            } else if d_sq < outer_sq {
+                let d = d_sq.sqrt() / MAX_RGB_DIST;
                 let factor = ((d - tol) / feather).clamp(0.0, 1.0);
                 let new_a = ((a as f32) * factor).round() as u8;
-                out_bgra[offset] = ((b as f32) * factor).round() as u8;
-                out_bgra[offset + 1] = ((g as f32) * factor).round() as u8;
-                out_bgra[offset + 2] = ((r as f32) * factor).round() as u8;
-                out_bgra[offset + 3] = new_a;
+                px[0] = ((px[0] as f32) * factor).round() as u8;
+                px[1] = ((px[1] as f32) * factor).round() as u8;
+                px[2] = ((px[2] as f32) * factor).round() as u8;
+                px[3] = new_a;
             }
         }
-        return Frame {
-            width: frame.width,
-            height: frame.height,
-            delay_ms: frame.delay_ms,
-            bgra: out_bgra,
-        };
+        return;
     }
 
     // Contiguous mode: Flood Fill (BFS) starting strictly from the outer borders.
-    // This protects letters, eyes, and details inside the character.
-    let mut is_bg = vec![false; total];
-    let mut visited = vec![false; total];
-    let mut queue = VecDeque::with_capacity(w * 2 + h * 2);
-
-    let check_and_enqueue = |idx: usize,
-                                 q: &mut VecDeque<usize>,
-                                 vis: &mut [bool],
-                                 bg: &mut [bool]| {
-        if vis[idx] {
-            return;
-        }
-        vis[idx] = true;
-        let offset = idx * 4;
-        let a = frame.bgra[offset + 3];
-        if a == 0 {
-            // Already transparent
-            bg[idx] = true;
-            q.push_back(idx);
-            return;
-        }
-        let b = frame.bgra[offset];
-        let g = frame.bgra[offset + 1];
-        let r = frame.bgra[offset + 2];
-        let d = color_dist(b, g, r, a, tr, tg, tb);
-        if d <= tol {
-            bg[idx] = true;
-            q.push_back(idx);
-        }
-    };
-
-    // Border rows (top & bottom)
-    for x in 0..w {
-        check_and_enqueue(x, &mut queue, &mut visited, &mut is_bg);
-        check_and_enqueue((h - 1) * w + x, &mut queue, &mut visited, &mut is_bg);
-    }
-    // Border columns (left & right)
-    for y in 0..h {
-        check_and_enqueue(y * w, &mut queue, &mut visited, &mut is_bg);
-        check_and_enqueue(y * w + (w - 1), &mut queue, &mut visited, &mut is_bg);
+    // Thread-local scratch buffers to avoid heap allocation churn on every frame.
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<u8>, VecDeque<u32>)> =
+            const { std::cell::RefCell::new((Vec::new(), VecDeque::new())) };
     }
 
-    // 4-way BFS expansion
-    while let Some(idx) = queue.pop_front() {
-        let x = idx % w;
-        let y = idx / w;
+    SCRATCH.with(|scratch| {
+        let (ref mut status, ref mut queue) = *scratch.borrow_mut();
+        status.clear();
+        status.resize(total, 0); // bit 0 = visited, bit 1 = is_bg
+        queue.clear();
 
-        let neighbors = [
-            if x > 0 { Some(idx - 1) } else { None },
-            if x + 1 < w { Some(idx + 1) } else { None },
-            if y > 0 { Some(idx - w) } else { None },
-            if y + 1 < h { Some(idx + w) } else { None },
-        ];
-
-        for n_opt in neighbors.into_iter().flatten() {
-            if !visited[n_opt] {
-                visited[n_opt] = true;
-                let offset = n_opt * 4;
-                let a = frame.bgra[offset + 3];
-                if a == 0 {
-                    is_bg[n_opt] = true;
-                    queue.push_back(n_opt);
-                } else {
-                    let b = frame.bgra[offset];
-                    let g = frame.bgra[offset + 1];
-                    let r = frame.bgra[offset + 2];
-                    let d = color_dist(b, g, r, a, tr, tg, tb);
-                    if d <= tol {
-                        is_bg[n_opt] = true;
-                        queue.push_back(n_opt);
-                    }
-                }
+        let check_and_enqueue = |idx: usize,
+                                 q: &mut VecDeque<u32>,
+                                 st: &mut [u8]| {
+            if (st[idx] & 1) != 0 {
+                return;
             }
-        }
-    }
+            st[idx] |= 1;
+            let offset = idx * 4;
+            let a = bgra[offset + 3];
+            if a == 0 || color_dist_sq(bgra[offset], bgra[offset + 1], bgra[offset + 2], a, tr, tg, tb) <= tol_sq {
+                st[idx] |= 2;
+                q.push_back(idx as u32);
+            }
+        };
 
-    // Apply transparency to connected background, feather edges
-    for idx in 0..total {
-        let offset = idx * 4;
-        if is_bg[idx] {
-            out_bgra[offset] = 0;
-            out_bgra[offset + 1] = 0;
-            out_bgra[offset + 2] = 0;
-            out_bgra[offset + 3] = 0;
-        } else {
+        // Border rows (top & bottom)
+        for x in 0..w {
+            check_and_enqueue(x, queue, status);
+            check_and_enqueue((h - 1) * w + x, queue, status);
+        }
+        // Border columns (left & right)
+        for y in 0..h {
+            check_and_enqueue(y * w, queue, status);
+            check_and_enqueue(y * w + (w - 1), queue, status);
+        }
+
+        // 4-way BFS expansion (without sqrt or modulo divisions per neighbor check)
+        while let Some(idx_u32) = queue.pop_front() {
+            let idx = idx_u32 as usize;
             let x = idx % w;
             let y = idx / w;
-            let touches_bg = (x > 0 && is_bg[idx - 1])
-                || (x + 1 < w && is_bg[idx + 1])
-                || (y > 0 && is_bg[idx - w])
-                || (y + 1 < h && is_bg[idx + w]);
 
-            if touches_bg {
-                let a = out_bgra[offset + 3];
-                if a > 0 {
-                    let b = out_bgra[offset];
-                    let g = out_bgra[offset + 1];
-                    let r = out_bgra[offset + 2];
-                    let d = color_dist(b, g, r, a, tr, tg, tb);
-                    if d < tol + feather {
-                        let factor = ((d - tol) / feather).clamp(0.0, 1.0);
-                        let new_a = ((a as f32) * factor).round() as u8;
-                        out_bgra[offset] = ((b as f32) * factor).round() as u8;
-                        out_bgra[offset + 1] = ((g as f32) * factor).round() as u8;
-                        out_bgra[offset + 2] = ((r as f32) * factor).round() as u8;
-                        out_bgra[offset + 3] = new_a;
+            if x > 0 {
+                check_and_enqueue(idx - 1, queue, status);
+            }
+            if x + 1 < w {
+                check_and_enqueue(idx + 1, queue, status);
+            }
+            if y > 0 {
+                check_and_enqueue(idx - w, queue, status);
+            }
+            if y + 1 < h {
+                check_and_enqueue(idx + w, queue, status);
+            }
+        }
+
+        // Apply transparency to connected background and feather boundary pixels (zero divisions)
+        for y in 0..h {
+            let row_base = y * w;
+            for x in 0..w {
+                let idx = row_base + x;
+                let offset = idx * 4;
+                if (status[idx] & 2) != 0 {
+                    bgra[offset] = 0;
+                    bgra[offset + 1] = 0;
+                    bgra[offset + 2] = 0;
+                    bgra[offset + 3] = 0;
+                } else {
+                    let touches_bg = (x > 0 && (status[idx - 1] & 2) != 0)
+                        || (x + 1 < w && (status[idx + 1] & 2) != 0)
+                        || (y > 0 && (status[idx - w] & 2) != 0)
+                        || (y + 1 < h && (status[idx + w] & 2) != 0);
+
+                    if touches_bg {
+                        let a = bgra[offset + 3];
+                        if a > 0 {
+                            let d_sq = color_dist_sq(bgra[offset], bgra[offset + 1], bgra[offset + 2], a, tr, tg, tb);
+                            if d_sq < outer_sq {
+                                let d = d_sq.sqrt() / MAX_RGB_DIST;
+                                let factor = ((d - tol) / feather).clamp(0.0, 1.0);
+                                let new_a = ((a as f32) * factor).round() as u8;
+                                bgra[offset] = ((bgra[offset] as f32) * factor).round() as u8;
+                                bgra[offset + 1] = ((bgra[offset + 1] as f32) * factor).round() as u8;
+                                bgra[offset + 2] = ((bgra[offset + 2] as f32) * factor).round() as u8;
+                                bgra[offset + 3] = new_a;
+                            }
+                        }
                     }
                 }
             }
         }
-    }
-
-    Frame {
-        width: frame.width,
-        height: frame.height,
-        delay_ms: frame.delay_ms,
-        bgra: out_bgra,
-    }
+    });
 }

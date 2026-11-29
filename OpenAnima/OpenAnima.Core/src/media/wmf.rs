@@ -11,7 +11,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFMediaType_Video, MFVideoFormat_RGB32,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MF_MT_DEFAULT_STRIDE, MF_PD_DURATION, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
+    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
     MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_VERSION, MFSTARTUP_NOSOCKET,
 };
@@ -71,6 +72,7 @@ pub struct VideoMetadata {
     pub stride: i32,
 }
 
+#[allow(dead_code)]
 pub struct DecodedFrame {
     pub timestamp_secs: f64,
     /// RGBA/BGRA 32-bit pixel buffer in top-down row order
@@ -186,12 +188,23 @@ impl WmfVideoDecoder {
         }
     }
 
+    #[allow(dead_code)]
     pub fn read_next_frame(&mut self) -> Result<Option<DecodedFrame>, String> {
-        let width = self.metadata.width;
-        let height = self.metadata.height;
-        let stride = self.metadata.stride;
-        let row_bytes = (width * 4) as usize;
+        let mut buf = Vec::new();
+        match self.read_next_frame_into(&mut buf, None)? {
+            Some(ts) => Ok(Some(DecodedFrame { timestamp_secs: ts, data: buf })),
+            None => Ok(None),
+        }
+    }
 
+    /// Reads the next video frame into a reusable buffer `output`.
+    /// If `min_timestamp_secs` is `Some(t)` and a sample arrives before `t`,
+    /// skips locking and copying pixel memory completely (returns `Ok(Some(ts))`? No, keeps looping until >= `t` or EOF).
+    pub fn read_next_frame_into(
+        &mut self,
+        output: &mut Vec<u8>,
+        min_timestamp_secs: Option<f64>,
+    ) -> Result<Option<f64>, String> {
         unsafe {
             loop {
                 let mut actual_stream_index = 0u32;
@@ -213,13 +226,50 @@ impl WmfVideoDecoder {
                     return Err("MF_SOURCE_READERF_ERROR encountered in video stream".to_string());
                 }
 
+                if (stream_flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
+                    if let Ok(current_type) = reader.GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32) {
+                        if let Ok(val) = current_type.GetUINT64(&MF_MT_FRAME_SIZE) {
+                            let new_w = (val >> 32) as u32;
+                            let new_h = (val & 0xFFFF_FFFF) as u32;
+                            if new_w > 0 && new_h > 0 {
+                                self.metadata.width = new_w;
+                                self.metadata.height = new_h;
+                            }
+                        }
+                        if let Ok(s) = current_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
+                            self.metadata.stride = s as i32;
+                        }
+                    }
+                }
+
                 if (stream_flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
                     return Ok(None);
+                }
+
+                let timestamp_secs = if timestamp > 0 {
+                    timestamp as f64 / 10_000_000.0
+                } else {
+                    0.0
+                };
+
+                if let Some(min_ts) = min_timestamp_secs {
+                    if timestamp_secs + 0.002 < min_ts {
+                        // Skip sample BEFORE locking buffer or copying any pixel bytes!
+                        continue;
+                    }
                 }
 
                 let Some(sample) = sample else {
                     continue;
                 };
+
+                let width = self.metadata.width;
+                let height = self.metadata.height;
+                let stride = self.metadata.stride;
+                let row_bytes = (width as usize).saturating_mul(4);
+                if row_bytes == 0 || height == 0 {
+                    continue;
+                }
 
                 let buffer = sample.ConvertToContiguousBuffer()
                     .map_err(|e| format!("ConvertToContiguousBuffer failed: {:?}", e))?;
@@ -233,7 +283,7 @@ impl WmfVideoDecoder {
                 let _guard = BufferLockGuard(&buffer);
 
                 // Prevent Undefined Behavior on null pointer or empty samples
-                if ptr.is_null() || cur_len == 0 || cur_len < row_bytes as u32 {
+                if ptr.is_null() || (cur_len as usize) < row_bytes {
                     continue;
                 }
 
@@ -242,22 +292,22 @@ impl WmfVideoDecoder {
                 // Orientation MUST respect the authoritative stride from media type
                 let is_bottom_up = stride < 0;
 
-                // Pitch calculation: prioritize known stride, only deduce if cleanly divisible
-                let expected_bytes = (height * width * 4) as usize;
-                let pitch = if stride != 0 && stride.abs() >= (width * 4) as i32 {
-                    stride.abs() as usize
-                } else if height > 0 && (cur_len as usize) >= expected_bytes && (cur_len as usize % height as usize == 0) {
+                // Pitch calculation: handle i32::MIN safely via unsigned_abs
+                let expected_bytes = row_bytes.saturating_mul(height as usize);
+                let abs_stride = stride.unsigned_abs() as usize;
+                let pitch = if stride != 0 && abs_stride >= row_bytes {
+                    abs_stride
+                } else if (cur_len as usize) >= expected_bytes && (cur_len as usize % height as usize == 0) {
                     (cur_len as usize) / (height as usize)
                 } else {
                     row_bytes
                 };
 
-                let total_bytes = (width * height * 4) as usize;
-                let mut output = vec![0u8; total_bytes];
+                output.resize(expected_bytes, 0);
 
-                // Fast path: bulk SIMD copy for contiguous top-down frames
-                if !is_bottom_up && pitch == row_bytes && src_slice.len() >= total_bytes {
-                    output.copy_from_slice(&src_slice[..total_bytes]);
+                // Fast path: bulk copy for contiguous top-down frames
+                if !is_bottom_up && pitch == row_bytes && src_slice.len() >= expected_bytes {
+                    output[..expected_bytes].copy_from_slice(&src_slice[..expected_bytes]);
                 } else {
                     for y in 0..height as usize {
                         let src_y = if is_bottom_up {
@@ -269,23 +319,14 @@ impl WmfVideoDecoder {
                         let src_offset = src_y * pitch;
                         let dst_offset = y * row_bytes;
 
-                        if src_offset + row_bytes <= src_slice.len() {
+                        if src_offset + row_bytes <= src_slice.len() && dst_offset + row_bytes <= output.len() {
                             output[dst_offset..dst_offset + row_bytes]
                                 .copy_from_slice(&src_slice[src_offset..src_offset + row_bytes]);
                         }
                     }
                 }
 
-                let timestamp_secs = if timestamp > 0 {
-                    timestamp as f64 / 10_000_000.0
-                } else {
-                    0.0
-                };
-
-                return Ok(Some(DecodedFrame {
-                    timestamp_secs,
-                    data: output,
-                }));
+                return Ok(Some(timestamp_secs));
             }
         }
     }

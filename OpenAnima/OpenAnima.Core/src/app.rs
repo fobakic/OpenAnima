@@ -54,7 +54,7 @@ impl Core {
             return Ok(cached.clone());
         }
         // Enforce 256 MB memory budget for unreferenced animations before inserting a new one
-        self.enforce_cache_budget(256 * 1024 * 1024);
+        self.enforce_cache_budget(64 * 1024 * 1024);
 
         let frames = Arc::new(decode_file(path)?);
         self.frames_decoded += frames.frames.len() as u64;
@@ -86,20 +86,44 @@ impl Core {
         let params = &req.params;
 
         match req.cmd.as_str() {
-            "core.hello" => Response::ok(
-                req.id,
-                json!({
-                    "protocol": PROTOCOL_VERSION,
-                    "pid": std::process::id(),
-                    "capabilities": [
-                        "overlay.play", "overlay.stop", "overlay.list", "overlay.set",
-                        "media.info", "media.convert_start", "media.convert_cancel",
-                        "trigger.load", "trigger.start", "trigger.stop",
-                        "trigger.status", "core.stats"
-                    ],
-                    "engine": "ahash+dhash",
-                }),
-            ),
+            "core.hello" => {
+                let mut caps = vec![
+                    "overlay.play",
+                    "overlay.stop",
+                    "overlay.stop_all",
+                    "overlay.list",
+                    "overlay.set",
+                    "media.info",
+                    "media.convert_start",
+                    "media.convert_cancel",
+                    "core.stats",
+                    "core.trim_memory",
+                    "ui.show",
+                ];
+                #[cfg(feature = "triggers")]
+                caps.extend_from_slice(&[
+                    "trigger.load",
+                    "trigger.start",
+                    "trigger.stop",
+                    "trigger.list",
+                    "trigger.status",
+                    "trigger.tick",
+                ]);
+                Response::ok(
+                    req.id,
+                    json!({
+                        "protocol": PROTOCOL_VERSION,
+                        "pid": std::process::id(),
+                        "capabilities": caps,
+                        "engine": "ahash+dhash",
+                    }),
+                )
+            }
+
+            "ui.show" => {
+                let shown = crate::ui::request_show_ui_window();
+                Response::ok(req.id, json!({ "shown": shown }))
+            }
 
             "core.ping" => Response::ok(
                 req.id,
@@ -162,6 +186,7 @@ impl Core {
             "overlay.stop_all" => {
                 self.overlays.destroy_all();
                 self.prune_unused_media();
+                trim_working_set();
                 Response::ok(req.id, json!({ "remaining": self.overlays.len() }))
             }
             "core.trim_memory" => {
@@ -190,6 +215,17 @@ impl Core {
             "overlay.topmost_watchdog" => {
                 self.overlays.enforce_topmost();
                 Response::ok(req.id, json!({ "ok": true }))
+            }
+            "pet.play" => self.pet_play(req),
+            "pet.set_unique" => {
+                let id = overlay_id(params);
+                let enabled = params.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                if let Some(overlay) = self.overlays.get_mut(id) {
+                    overlay.set_pet_unique(enabled);
+                    Response::ok(req.id, json!({ "updated": id, "unique_enabled": enabled }))
+                } else {
+                    Response::err(req.id, format!("unknown overlay {id}"))
+                }
             }
 
             #[cfg(feature = "triggers")]
@@ -243,12 +279,81 @@ impl Core {
             }
             #[cfg(feature = "triggers")]
             "trigger.tick" => {
-                let now = params.get("now_ms").and_then(Value::as_u64).unwrap_or(0);
+                let now = params
+                    .get("now_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_else(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0)
+                    });
                 let outcomes = self.triggers.tick(now);
                 Response::ok(req.id, json!({ "outcomes": outcomes }))
             }
 
             other => Response::err(req.id, format!("unknown command '{other}'")),
+        }
+    }
+
+    fn pet_play(&mut self, req: &Request) -> Response {
+        let params = &req.params;
+        let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
+        if path.is_empty() {
+            return Response::err(req.id, "missing 'path'");
+        }
+        let pack = match crate::pet::PetPack::load_from_opanim(Path::new(path)) {
+            Ok(p) => p,
+            Err(e) => return Response::err(req.id, e),
+        };
+        let x = params.get("x").and_then(Value::as_i64).unwrap_or(200) as i32;
+        let y = params.get("y").and_then(Value::as_i64).unwrap_or(200) as i32;
+        let scale = params.get("scale").and_then(Value::as_f64).unwrap_or(pack.manifest.defaults.scale);
+        let smooth = params.get("smooth").and_then(Value::as_bool).unwrap_or(pack.manifest.defaults.smooth);
+        let always_on_top = params.get("always_on_top").and_then(Value::as_bool).unwrap_or(true);
+        let click_through = params.get("click_through").and_then(Value::as_bool).unwrap_or(false);
+        let bouncy = params.get("bouncy").and_then(Value::as_bool).unwrap_or(pack.manifest.defaults.bouncy);
+        let unique_enabled = params.get("unique_enabled").and_then(Value::as_bool).unwrap_or(true);
+        let chroma_key = params.get("chroma_key").and_then(Value::as_bool).unwrap_or(pack.manifest.defaults.chroma_enabled);
+        let chroma_color = parse_hex_color(params.get("chroma_color").and_then(Value::as_str)).unwrap_or([255, 255, 255]);
+        let chroma_tolerance = params.get("chroma_tolerance").and_then(Value::as_f64).unwrap_or(0.15) as f32;
+        let chroma_contiguous = params.get("chroma_contiguous").and_then(Value::as_bool).unwrap_or(true);
+        let chroma_feather = params.get("chroma_feather").and_then(Value::as_f64).unwrap_or(0.04) as f32;
+        let chroma = ChromaKeyConfig {
+            enabled: chroma_key,
+            color_rgb: chroma_color,
+            tolerance: chroma_tolerance.clamp(0.001, 1.0),
+            contiguous: chroma_contiguous,
+            feather: chroma_feather.clamp(0.0, 0.25),
+        };
+        let alpha = params.get("alpha").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+        let label = params
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or(&pack.manifest.name)
+            .to_string();
+
+        match self.overlays.create_pet(
+            pack,
+            x,
+            y,
+            scale,
+            smooth,
+            always_on_top,
+            click_through,
+            bouncy,
+            unique_enabled,
+            chroma,
+            label,
+        ) {
+            Ok(id) => {
+                if let Some(overlay) = self.overlays.get_mut(id) {
+                    overlay.set_alpha(alpha);
+                }
+                trim_working_set();
+                Response::ok(req.id, json!({ "overlay_id": id }))
+            }
+            Err(e) => Response::err(req.id, e),
         }
     }
 
@@ -271,12 +376,13 @@ impl Core {
         let chroma_color = parse_hex_color(params.get("chroma_color").and_then(Value::as_str)).unwrap_or([255, 255, 255]);
         let chroma_tolerance = params.get("chroma_tolerance").and_then(Value::as_f64).unwrap_or(0.15) as f32;
         let chroma_contiguous = params.get("chroma_contiguous").and_then(Value::as_bool).unwrap_or(true);
+        let chroma_feather = params.get("chroma_feather").and_then(Value::as_f64).unwrap_or(0.04) as f32;
         let chroma = ChromaKeyConfig {
             enabled: chroma_key,
             color_rgb: chroma_color,
             tolerance: chroma_tolerance.clamp(0.001, 1.0),
             contiguous: chroma_contiguous,
-            feather: 0.04,
+            feather: chroma_feather.clamp(0.0, 0.25),
         };
         let alpha = params.get("alpha").and_then(Value::as_f64).unwrap_or(1.0) as f32;
         let label = params
@@ -285,16 +391,22 @@ impl Core {
             .unwrap_or(path)
             .to_string();
 
-        let frames = match self.load_media(Path::new(path)) {
-            Ok(f) => f,
-            Err(e) => return Response::err(req.id, e),
+        let provider = match crate::media::FrameProvider::open(Path::new(path)) {
+            Ok(p) => p,
+            Err(_) => {
+                let frames = match self.load_media(Path::new(path)) {
+                    Ok(f) => f,
+                    Err(e) => return Response::err(req.id, e),
+                };
+                crate::media::FrameProvider::from_frames(frames)
+            }
         };
-        let frame_count = frames.frames.len();
-        let frame_width = frames.width;
-        let frame_height = frames.height;
+        let frame_count = provider.total_frames();
+        let frame_width = provider.width();
+        let frame_height = provider.height();
 
         match self.overlays.create(
-            frames,
+            provider,
             x,
             y,
             fps,
@@ -311,6 +423,7 @@ impl Core {
                 if let Some(overlay) = self.overlays.get_mut(id) {
                     overlay.set_alpha(alpha);
                 }
+                trim_working_set();
                 Response::ok(
                     req.id,
                     json!({
@@ -331,6 +444,8 @@ impl Core {
             return Response::err(req.id, format!("unknown overlay {id}"));
         }
         self.overlays.destroy(id);
+        self.prune_unused_media();
+        trim_working_set();
         Response::ok(req.id, json!({ "stopped": id, "remaining": self.overlays.len() }))
     }
 
@@ -341,9 +456,12 @@ impl Core {
             return Response::err(req.id, format!("unknown overlay {id}"));
         };
 
-        if let Some(x) = params.get("x").and_then(Value::as_i64) {
-            let y = params.get("y").and_then(Value::as_i64).unwrap_or(overlay.y as i64) as i32;
-            overlay.move_to(x as i32, y);
+        let x_opt = params.get("x").and_then(Value::as_i64);
+        let y_opt = params.get("y").and_then(Value::as_i64);
+        if x_opt.is_some() || y_opt.is_some() {
+            let x = x_opt.unwrap_or(overlay.x as i64) as i32;
+            let y = y_opt.unwrap_or(overlay.y as i64) as i32;
+            overlay.move_to(x, y);
         }
         if let Some(alpha) = params.get("alpha").and_then(Value::as_f64) {
             overlay.set_alpha(alpha as f32);
@@ -390,6 +508,10 @@ impl Core {
             chroma.contiguous = v;
             chroma_changed = true;
         }
+        if let Some(v) = params.get("chroma_feather").and_then(Value::as_f64) {
+            chroma.feather = (v as f32).clamp(0.0, 0.25);
+            chroma_changed = true;
+        }
         if chroma_changed {
             overlay.set_chroma(chroma);
         }
@@ -423,8 +545,9 @@ impl Core {
                     "chroma_tolerance": o.chroma.tolerance,
                     "chroma_contiguous": o.chroma.contiguous,
                     "visible": o.visible,
-                    "frames": o.frames.frames.len(),
-                    "source": o.frames.source,
+                    "frames": o.total_frames,
+                    "source": o.source.clone(),
+                    "pet_state": o.pet.as_ref().map(|p| p.state.display_upper()),
                 }))
             })
             .collect()
@@ -477,6 +600,7 @@ impl Core {
                 contiguous: chroma_contiguous,
                 feather: 0.04,
             },
+            auto_chroma_color: params.get("auto_chroma_color").and_then(Value::as_bool).unwrap_or(false),
             quality_level: 6,
         };
 
@@ -629,12 +753,18 @@ pub fn working_set_mb() -> f64 {
     0.0
 }
 
-/// Flushes non-essential physical memory pages from the process working set back to the OS.
+/// Flushes non-essential physical memory pages from the process working set back to the OS,
+/// preceded by a full mimalloc cache sweep to decommit unused heap pages.
 pub fn trim_working_set() {
     use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
     use windows::Win32::System::Threading::GetCurrentProcess;
 
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+
     unsafe {
+        mi_collect(true);
         let _ = K32EmptyWorkingSet(GetCurrentProcess());
     }
 }
